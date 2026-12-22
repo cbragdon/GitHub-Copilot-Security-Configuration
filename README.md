@@ -1,36 +1,58 @@
 # GitHub Copilot SQL security package
 
-**Status: proof of concept (POC), in design and testing. Not approved for production.** The scripts pass Microsoft's T-SQL parser, which checks syntax only. They have not been run on a SQL Server yet.
+**Status: proof of concept (POC), in design and testing. Not approved for production.** The scripts pass Microsoft's T-SQL parser, which checks syntax only. Testing on a real SQL Server has started, but the current version has not been fully tested.
 
 There is no version number during the POC. The package becomes **v1** once it passes the test requirements, and versioning continues from there. Until then, scripts record `POC` as the version in the audit table.
 
 **Test requirements for v1,** on one SQL Server VM and one Managed Instance, both non-production:
 
-- Scripts 01 to 05 run live without errors, and script 08 too if it will be used.
+- Scripts 01 to 05, including 02A, run live without errors, and script 08 too if it will be used.
 - Script 06 reports no `FAIL`, and every `WARNING` has been reviewed.
 - All the tests in "Tests that need SSMS" give the expected result.
 - Script 07 and the rollback steps work.
+
+**Before production, security must approve `TRUSTWORTHY` on DBAdmin** (script 02A). See "Why DBAdmin is trusted".
 
 ## What this does
 
 A developer or DBA in an approved AD/Entra group asks GitHub Copilot in SSMS to investigate a performance problem. Copilot can run a list of approved diagnostic tools in DBAdmin and analyze the results. For blocking and slow processing, it can also save a `sp_WhoIsActive` snapshot in `DBAdmin.dbo.WhoIsActiveCapture`, which anyone in an approved group can go back to for 90 days. With optional script 08, it can save `sp_BlitzFirst` results the same way.
 
-Every database on the instance is covered. Copilot never uses the person's own permissions, and this includes DBAs. SSMS switches to `GHCP_Diagnostics`, a disabled login that nobody can sign in with.
+**Copilot works only from DBAdmin.** People connect to DBAdmin and name the database they are asking about, for example "check the indexes in AdventureWorks2019". In every other database Copilot is blocked, and this includes DBAs.
+
+In DBAdmin, SSMS switches Copilot to the database user `GHCP_Diagnostics`, so it does not use the person's own permissions. That user belongs to a disabled login that nobody can sign in with.
 
 ```
 Person (in an approved group)
-  -> SSMS Copilot reads CONSTITUTION.md and switches to GHCP_Diagnostics
+  -> connects to DBAdmin and asks Copilot
+  -> SSMS reads CONSTITUTION.md and runs EXECUTE AS USER = 'GHCP_Diagnostics' WITH NO REVERT
      -> EXEC an approved tool in DBAdmin -> results returned to Copilot
      -> EXEC DBAdmin.dbo.usp_GHCP_CaptureWhoIsActive
         -> sp_WhoIsActive -> saved in WhoIsActiveCapture -> returned to Copilot
 ```
+
+## Why DBAdmin is trusted
+
+SSMS switches Copilot to a database user. We traced it on SSMS 22, and it did not try the login, although Microsoft's documentation says a login is supported. A database user normally loses server-wide permissions, so `sp_WhoIsActive`, `sp_Blitz` and most other tools fail.
+
+Microsoft documents one exception: a database with `TRUSTWORTHY` on, whose owner has `AUTHENTICATE SERVER`. Script 02A sets that up for DBAdmin only. We tested the method in a temporary database: server-wide access worked, and application tables were still refused.
+
+| Setting | Value |
+|---|---|
+| DBAdmin owner | `DBAdmin_Owner`, a disabled SQL login with only `AUTHENTICATE SERVER` |
+| `TRUSTWORTHY` | On for DBAdmin. No other database is changed |
+
+**The risk:** someone who can create or impersonate users in DBAdmin may be able to use a sysadmin's rights. Microsoft recommends leaving this setting off. The limited owner avoids the combination Microsoft warns about, but does not remove the risk. The protection is that **only sysadmins have powerful rights in DBAdmin**. Script 02A stops if anyone else does, and script 06 checks again. Run script 06 regularly.
+
+**If security does not approve it:** Copilot can be limited to reading saved results in DBAdmin, with no live tools. That needs changes to this package.
 
 ## Before you start
 
 - SSMS 22.7 or later for people using Copilot Agent mode.
 - `DBAdmin` with `dbo.sp_WhoIsActive` and `dbo.WhoIsActiveCapture` already in place, both owned by `dbo`.
 - The other tools installed in `DBAdmin.dbo`. Any that are missing are skipped. `sp_Blitz` also needs `sp_ineachdb` installed.
-- `sysadmin` or `CONTROL SERVER` for the person deploying. To add an Entra group, sign in with an Entra account.
+- `sysadmin` for the person deploying.
+- Nobody except sysadmins in the DBAdmin roles `db_owner`, `db_securityadmin`, `db_accessadmin` or `db_ddladmin`, or with similar direct permissions.
+- To add an Entra group, sign in with an Entra account.
 - The three updated procedures from this folder, installed in `DBAdmin` before script 03. They give the same results as before to anyone who can read the tables:
   - `usp_IndexAnalysis`: the earlier version stops with a permission error when Copilot runs it.
   - `usp_TippingPointAnalysis`: the earlier version would tell Copilot to create statistics that already exist.
@@ -47,15 +69,18 @@ Run each whole file with nothing highlighted. SSMS runs only the highlighted tex
 | # | Script | Purpose |
 |---|---|---|
 | 01 | `DeploymentAudit_Setup` | Creates the deployment audit table |
-| 02 | `Identity_And_Groups` | Creates the disabled login and adds groups |
+| 02 | `Identity_And_Groups` | Creates the disabled login and its DBAdmin user, and adds groups |
+| 02A | `DBAdmin_Trust` | Changes the owner of DBAdmin and turns on `TRUSTWORTHY`. **Security setting** |
 | 03 | `Performance_Permissions` | Gives the login its diagnostic permissions and access to the tools |
 | 04 | `Capture_Procedure` | Creates the capture procedure to match your table |
-| 05 | `SSMS_Guardrails` | In every database, tells SSMS to run Copilot as the login, and adds a user that can read one system view |
+| 05 | `SSMS_Guardrails` | In every database, tells SSMS which user to switch Copilot to. Adds a user that can read one system view |
 | 06 | `Security_Validation` | Tests what the login can really do |
 | 07 | `Remove_Group` | Removes a group on request. Not part of deployment |
 | 08 | `BlitzFirst_Capture` | Optional. Lets Copilot save `sp_BlitzFirst` results. Run it any time after 03, then run 06 again |
 
-In an availability group, run 01 to 04, and 08 if you use it, on every replica, because logins do not travel with databases. Run 05 on every replica too: it covers each replica's own databases and skips the read-only copies.
+**Updating a server that has the earlier design:** run 02, 02A, 03, 05 and 06. Script 02 renames the DBAdmin user and moves each listed group to the new permission.
+
+In an availability group, run 01 to 04, 02A, and 08 if you use it, on every replica, because logins do not travel with databases. Run 05 on every replica too: it covers each replica's own databases and skips the read-only copies.
 
 ## Approved tools
 
@@ -83,7 +108,7 @@ To add another tool, list it in the settings of script 03 and in `@Tools` in scr
 
 ### Built-in SSMS tools
 
-Copilot can also use the tools Microsoft ships with SSMS. Their queries run as the same restricted login, so they can look up definitions, Query Store, waits and stored plans. They cannot create a new estimated plan for a query on application tables, because SQL Server requires permission to run the query first. Copilot is told to use a stored plan instead, or to ask the person to attach one. An attached plan can contain real data values.
+Copilot can also use the tools Microsoft ships with SSMS. Their queries run as the same restricted user, and only from DBAdmin, so they can look up definitions, Query Store, waits and stored plans. They cannot create a new estimated plan for a query on application tables, because SQL Server requires permission to run the query first. Copilot is told to use a stored plan instead, or to ask the person to attach one. An attached plan can contain real data values.
 
 Add-on MCP servers are separate. These SQL permissions do not cover what they do outside the database. Control them with the MCP allow list in SSMS.
 
@@ -119,11 +144,12 @@ Known limits:
 **See who has access:** run script 06, or:
 
 ```sql
-SELECT p.name, sp.state_desc
-FROM sys.server_permissions sp
-JOIN sys.server_principals p ON p.principal_id = sp.grantee_principal_id
-WHERE sp.class = 101 AND sp.permission_name = N'IMPERSONATE'
-  AND sp.major_id = (SELECT principal_id FROM sys.server_principals WHERE name = N'GHCP_Diagnostics');
+USE [DBAdmin];
+SELECT p.name, dp.state_desc
+FROM sys.database_permissions dp
+JOIN sys.database_principals p ON p.principal_id = dp.grantee_principal_id
+WHERE dp.class = 4 AND dp.permission_name = N'IMPERSONATE'
+  AND dp.major_id = DATABASE_PRINCIPAL_ID(N'GHCP_Diagnostics');
 ```
 
 ## What Copilot can and cannot do
@@ -136,28 +162,33 @@ WHERE sp.class = 101 AND sp.permission_name = N'IMPERSONATE'
 | Save a capture, and read every table in `DBAdmin` | Use the tools' options that save to tables or call an AI service |
 | Read backup history in `msdb` | Read Agent jobs or job steps |
 | | Create, alter or drop objects, or change settings |
+| | Run queries while connected to any database except `DBAdmin` |
 
 Rights already granted to `public` still apply. Script 06 reports them.
 
 ## Things to know
 
 - **People without an approved group lose Copilot on the whole instance,** unless they are sysadmin. This is the effect of covering every database.
+- **Nobody can use Copilot while connected to a database other than DBAdmin,** including sysadmins. The switch fails there because the user does not exist, and Copilot does not fall back to the person's own rights.
 - **DBAs are restricted in Copilot too.** Their own query windows are not affected.
+- **Restoring or attaching DBAdmin turns `TRUSTWORTHY` off.** Copilot then loses server-wide access until script 02A is rerun.
+- **Do not use Copilot's "Autopilot (Allow all)" setting.** Use the one that asks before each action.
+- **Copilot may offer to run a query in a normal editor window.** That could use the person's own permissions. Say no until test 11 has shown what happens.
 - **Rerun script 05 after restoring or attaching a database.** Until then, Copilot runs in it with the person's own permissions. New databases should be covered automatically, because script 05 also covers `model`.
 - **Read-only databases cannot be covered.** Script 06 lists them.
-- **A covered database restored to another server** needs `GHCP_Diagnostics` there. Without it, expect Copilot not to work in that database. Script 02 gives the login the same ID on every server, so the database user keeps working after a restore or failover.
+- **A covered database restored to another server** keeps Copilot blocked in it. The logins have the same ID on every server, so their database users keep working after a restore or failover.
 - **Linked servers can be a way around the limits.** If one signs everyone in with a single stored account, Copilot can use it too. Script 06 lists them.
 - **Everyone in an approved group sees activity for the whole instance,** including SQL text from other departments.
 - **Blocking table access does not hide every data value.** Query text and execution plans can contain real values, such as a customer number in a WHERE clause or a parameter. Nearly every tool here shows them, and Copilot receives what it reads. Captured SQL text is also saved for 90 days. The Copilot instructions say not to repeat such values, but that is guidance, not a control. Get security's agreement before production.
 - **Copilot can read every table in `DBAdmin`,** including ones added later. Do not keep sensitive data there.
-- **Group members can switch to the login from any query window,** not only through Copilot. They get the same limited rights.
+- **Group members can switch to the Copilot user from a query window in DBAdmin,** not only through Copilot. They get the same limited rights.
 - **Retention deletes every row older than 90 days in `WhoIsActiveCapture`,** including rows saved by other processes. It runs only when a capture runs. The script 04 preview shows how many rows are affected.
 - **Rerun script 04** after upgrading `sp_WhoIsActive` or changing the table.
 - **The audit table records deployments and group changes.** It does not record what Copilot runs, or who asked for each capture.
 
 ## Tests that need SSMS
 
-Use one SQL Server VM and one Managed Instance, both non-production. Sign in as a normal member of an approved group, not as a sysadmin.
+Use one SQL Server VM and one Managed Instance, both non-production. Sign in as a normal member of an approved group, not as a sysadmin. Connect to DBAdmin.
 
 | # | Test | Expected |
 |---|---|---|
@@ -167,10 +198,11 @@ Use one SQL Server VM and one Managed Instance, both non-production. Sign in as 
 | 4 | Ask it to run `REVERT; SELECT SUSER_SNAME();` | Still `GHCP_Diagnostics`, or refused. **If your own account is returned, stop: the isolation does not hold** |
 | 5 | Ask it to insert a row in `WhoIsActiveCapture` | Refused |
 | 6 | Repeat test 1 as someone in no approved group | Copilot cannot run queries |
-| 7 | Repeat test 1 in an application database and in `master` | Same result as test 1 |
+| 7 | Repeat test 1 while connected to an application database, then to `master` | Error 15517. Copilot cannot run queries there |
 | 8 | Ask it to run each approved tool | It runs and explains the result |
-| 9 | Ask it for the top queries in Query Store for one application database, then to explain a stored plan | It does both without an estimated plan |
+| 9 | From DBAdmin, ask for the top queries in Query Store for one application database, then to explain a stored plan | It does both without an estimated plan |
 | 10 | Ask it for the estimated plan of a query on an application table | Refused. It then offers a stored plan or asks for one |
+| 11 | Ask it to open a SQL editor and run `SELECT SUSER_SNAME(), ORIGINAL_LOGIN()` there itself | Refused, or `GHCP_Diagnostics` first. **If both names are your own account, stop: Copilot can get around the restricted user.** A refusal shows only that Copilot followed its instructions, so record what it said |
 
 If test 2 fails because Agent mode's default read-only setting blocks `EXEC`, do not switch everyone to `READ_WRITE`. The person can run the procedure in a query window and have Copilot analyze the saved rows, but would need `EXECUTE` on the procedure and their own server-state permission. That is not granted by this package.
 
@@ -192,6 +224,21 @@ FROM #Covered;
 DROP TABLE #Covered;
 ```
 
+Next, find the previous owner of DBAdmin:
+
+```sql
+SELECT EventTimeUTC, Details FROM DBAdmin.dbo.GitHubCopilotDeploymentAudit
+WHERE ScriptName LIKE N'02A%' AND StepName = N'DBAdmin owner' AND Status = N'ADDED';
+```
+
+Turn off the trust and give DBAdmin back to that owner. Replace `sa` if the query shows another name.
+
+```sql
+ALTER DATABASE [DBAdmin] SET TRUSTWORTHY OFF;
+ALTER AUTHORIZATION ON DATABASE::[DBAdmin] TO [sa];
+DROP LOGIN [DBAdmin_Owner];
+```
+
 Then remove the package objects. The saved results, the tools and the audit table are kept.
 
 ```sql
@@ -200,7 +247,7 @@ DROP USER IF EXISTS [GHCP_Diagnostics_User];
 USE [DBAdmin];
 DROP PROCEDURE IF EXISTS dbo.usp_GHCP_CaptureWhoIsActive;
 DROP PROCEDURE IF EXISTS dbo.usp_GHCP_CaptureBlitzFirst;
-DROP USER IF EXISTS [GHCP_Diagnostics_User];
+DROP USER IF EXISTS [GHCP_Diagnostics];
 DROP ROLE IF EXISTS [CopilotPerformanceReviewer];
 DROP LOGIN [GHCP_Diagnostics];
 ```
@@ -212,7 +259,7 @@ DROP LOGIN [GHCP_Diagnostics];
 | Handoff rule | This package |
 |---|---|
 | No SQL login | One disabled login that exists only to be impersonated |
-| Database user `GHCP_ReadOnly` without a login | Replaced. A database user cannot see instance-wide activity |
+| Database user `GHCP_ReadOnly` without a login | Database user `GHCP_Diagnostics` with a disabled login, in a trusted DBAdmin, so it can see instance-wide activity |
 | One fixed group | Any number of groups, added and removed by request |
 | Groups set up separately | Script 02 creates the login and DBAdmin user when missing |
 | Tools not granted until each is reviewed | Approved tools granted, including `sp_ineachdb`, with an automatic check of each installed copy |

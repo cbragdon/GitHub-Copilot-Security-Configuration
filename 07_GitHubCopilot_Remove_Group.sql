@@ -7,7 +7,8 @@
   RUN THIS WHEN A REQUEST IS SUBMITTED TO REMOVE A GROUP.
 
   What it does for each group listed below
-    1. Always removes IMPERSONATE on GHCP_Diagnostics. This ends the group's Copilot access.
+    1. Always removes IMPERSONATE on GHCP_Diagnostics, both on the DBAdmin user and on the login
+       (from the earlier design). This ends the group's Copilot access.
     2. Drops the DBAdmin user only if it has nothing beyond what script 02 provides.
     3. Drops the login only if the user is gone and the login has nothing else either.
   If the group has any other permission, role, ownership or database user, its login and user
@@ -44,6 +45,7 @@ DECLARE @ExecutionID uniqueidentifier = NEWID();
 DECLARE @ScriptName nvarchar(256) = N'07_GitHubCopilot_Remove_Group.sql';
 DECLARE @Version nvarchar(20) = N'POC';
 DECLARE @CopilotId int = (SELECT principal_id FROM sys.server_principals WHERE name = N'GHCP_Diagnostics');
+DECLARE @CopilotUserId int = DATABASE_PRINCIPAL_ID(N'GHCP_Diagnostics');
 DECLARE @Group sysname, @GroupId int, @GroupType char(1), @GroupSid varbinary(85);
 DECLARE @UserId int, @UserName sysname, @UserClear bit, @Reasons nvarchar(max);
 DECLARE @Db sysname, @Proc nvarchar(300), @Found int, @SQL nvarchar(max), @Step nvarchar(200);
@@ -101,10 +103,28 @@ BEGIN
             ---------------------------------------------------------------------------
             -- 1. Copilot access
             ---------------------------------------------------------------------------
-            SET @Step = N'Impersonate Copilot login';
-            IF @CopilotId IS NULL OR NOT EXISTS
-               (SELECT 1 FROM sys.server_permissions WHERE class = 101 AND major_id = @CopilotId
-                 AND grantee_principal_id = @GroupId AND permission_name = N'IMPERSONATE' AND state IN ('G','W'))
+            -- An Entra user made from a login can have 2 extra bytes on its SID, so compare the first 16.
+            SELECT @UserId = principal_id, @UserName = name FROM sys.database_principals
+            WHERE sid = @GroupSid OR (@GroupType = 'X' AND type = 'X' AND SUBSTRING(sid, 1, 16) = SUBSTRING(@GroupSid, 1, 16));
+
+            IF EXISTS (SELECT 1 FROM sys.server_permissions WHERE class = 101 AND major_id = @CopilotId
+                       AND grantee_principal_id = @GroupId AND permission_name = N'IMPERSONATE' AND state IN ('G','W'))
+            BEGIN
+                SET @Step = N'Old login permission';
+                IF @WhatIf = 0
+                BEGIN
+                    SET @SQL = N'REVOKE IMPERSONATE ON LOGIN::[GHCP_Diagnostics] FROM ' + QUOTENAME(@Group) + N' CASCADE;';
+                    EXEC master.sys.sp_executesql @SQL;
+                END;
+                INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
+                VALUES (@Step, @Group, N'IMPERSONATE', CASE WHEN @WhatIf = 1 THEN N'WOULD_REMOVE' ELSE N'REMOVED' END,
+                        N'IMPERSONATE on the login.', CASE WHEN @WhatIf = 1 THEN N'NONE' ELSE N'COMMITTED' END);
+            END;
+
+            SET @Step = N'Impersonate Copilot user';
+            IF @UserId IS NULL OR NOT EXISTS
+               (SELECT 1 FROM sys.database_permissions WHERE class = 4 AND major_id = @CopilotUserId
+                 AND grantee_principal_id = @UserId AND permission_name = N'IMPERSONATE' AND state IN ('G','W'))
                 INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
                 VALUES (@Step, @Group, N'IMPERSONATE', N'SKIPPED', N'The group did not have this permission.', N'NONE');
             ELSE IF @WhatIf = 1
@@ -112,8 +132,8 @@ BEGIN
                 VALUES (@Step, @Group, N'IMPERSONATE', N'WOULD_REMOVE', N'Would revoke.', N'NONE');
             ELSE
             BEGIN
-                SET @SQL = N'REVOKE IMPERSONATE ON LOGIN::[GHCP_Diagnostics] FROM ' + QUOTENAME(@Group) + N' CASCADE;';
-                EXEC master.sys.sp_executesql @SQL;
+                SET @SQL = N'REVOKE IMPERSONATE ON USER::[GHCP_Diagnostics] FROM ' + QUOTENAME(@UserName) + N' CASCADE;';
+                EXEC sys.sp_executesql @SQL;
                 INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
                 VALUES (@Step, @Group, N'IMPERSONATE', N'REMOVED', N'Copilot access ended.', N'COMMITTED');
             END;
@@ -122,9 +142,6 @@ BEGIN
             -- 2. DBAdmin user: anything beyond CONNECT means it is used for something else
             ---------------------------------------------------------------------------
             SET @Step = N'Group user in DBAdmin';
-            -- An Entra user made from a login can have 2 extra bytes on its SID, so compare the first 16.
-            SELECT @UserId = principal_id, @UserName = name FROM sys.database_principals
-            WHERE sid = @GroupSid OR (@GroupType = 'X' AND type = 'X' AND SUBSTRING(sid, 1, 16) = SUBSTRING(@GroupSid, 1, 16));
             IF @UserId IS NULL
             BEGIN
                 SET @UserClear = 1;
@@ -134,7 +151,8 @@ BEGIN
             ELSE
             BEGIN
                 IF EXISTS (SELECT 1 FROM sys.database_permissions WHERE grantee_principal_id = @UserId
-                           AND NOT (class = 0 AND permission_name = N'CONNECT' AND state = 'G'))
+                           AND NOT (class = 0 AND permission_name = N'CONNECT' AND state = 'G')
+                           AND NOT (class = 4 AND major_id = @CopilotUserId AND permission_name = N'IMPERSONATE' AND state IN ('G','W')))
                     SET @Reasons = @Reasons + N'has other DBAdmin permissions; ';
                 IF EXISTS (SELECT 1 FROM sys.database_permissions WHERE grantor_principal_id = @UserId)
                     SET @Reasons = @Reasons + N'has granted permissions to others; ';

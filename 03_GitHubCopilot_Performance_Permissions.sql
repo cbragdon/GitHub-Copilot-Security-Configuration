@@ -34,8 +34,9 @@
 
   Not granted: reading application tables, any INSERT/UPDATE/DELETE, any DDL, SHOWPLAN.
 
-  The DBAdmin user is named GHCP_Diagnostics_User on purpose. If a user shared the login's
-  name, SSMS could switch to the database user and lose the server permissions.
+  The DBAdmin user GHCP_Diagnostics comes from script 02. The server permissions reach Copilot
+  only because script 02A marks DBAdmin as trusted. The msdb user is named
+  GHCP_Diagnostics_User on purpose, so that SSMS cannot switch to it there.
 
   Rerun after installing or upgrading a tool. Taking a tool off the list does not revoke it.
 
@@ -166,42 +167,37 @@ WHERE p.grantee_principal_id = @LoginId AND p.state IN ('G','W')
   AND p.permission_name COLLATE DATABASE_DEFAULT NOT IN (SELECT PermissionName FROM @Required);
 
 ---------------------------------------------------------------------------------------
--- 2. DBAdmin: role, user, membership and SELECT on the capture table
+-- 2. DBAdmin: role, membership and SELECT
 ---------------------------------------------------------------------------------------
 BEGIN TRY
-    SET @Step = N'DBAdmin role, user and SELECT';
+    SET @Step = N'DBAdmin role and SELECT';
     SELECT @ExistingUser = name FROM sys.database_principals WHERE sid = @LoginSid;
-    IF @ExistingUser IS NOT NULL AND @ExistingUser <> N'GHCP_Diagnostics_User'
-        THROW 51301, N'GHCP_Diagnostics is already mapped to a different DBAdmin user. Review it first.', 1;
-    IF @ExistingUser IS NULL AND EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'GHCP_Diagnostics_User')
-        THROW 51302, N'DBAdmin has a GHCP_Diagnostics_User that belongs to another login. Fix the orphaned user first.', 1;
+    IF ISNULL(@ExistingUser, N'') <> N'GHCP_Diagnostics'
+        THROW 51301, N'The GHCP_Diagnostics user is missing from DBAdmin or has another name. Run script 02 live first.', 1;
     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'CopilotPerformanceReviewer' AND type <> 'R')
         THROW 51303, N'CopilotPerformanceReviewer exists but is not a database role.', 1;
 
-    IF @ExistingUser IS NOT NULL
-       AND EXISTS (SELECT 1 FROM sys.database_role_members
+    IF EXISTS (SELECT 1 FROM sys.database_role_members
                    WHERE role_principal_id = DATABASE_PRINCIPAL_ID(N'CopilotPerformanceReviewer')
-                     AND member_principal_id = DATABASE_PRINCIPAL_ID(N'GHCP_Diagnostics_User'))
+                     AND member_principal_id = DATABASE_PRINCIPAL_ID(N'GHCP_Diagnostics'))
        AND EXISTS (SELECT 1 FROM sys.database_permissions
                    WHERE class = 0 AND state IN ('G','W') AND permission_name COLLATE DATABASE_DEFAULT = N'SELECT'
                      AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'CopilotPerformanceReviewer'))
         INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
-        VALUES (@Step, N'CopilotPerformanceReviewer', N'SELECT', N'EXISTS', N'Role, user, membership and SELECT are in place.', N'NONE');
+        VALUES (@Step, N'CopilotPerformanceReviewer', N'SELECT', N'EXISTS', N'Role, membership and SELECT are in place.', N'NONE');
     ELSE IF @WhatIf = 1
         INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
-        VALUES (@Step, N'CopilotPerformanceReviewer', N'SELECT', N'WOULD_ADD', N'Would add whichever of role, user, membership and SELECT are missing.', N'NONE');
+        VALUES (@Step, N'CopilotPerformanceReviewer', N'SELECT', N'WOULD_ADD', N'Would add whichever of role, membership and SELECT are missing.', N'NONE');
     ELSE
     BEGIN
         BEGIN TRANSACTION;
         IF DATABASE_PRINCIPAL_ID(N'CopilotPerformanceReviewer') IS NULL
             EXEC (N'CREATE ROLE [CopilotPerformanceReviewer] AUTHORIZATION [dbo];');
-        IF @ExistingUser IS NULL
-            EXEC (N'CREATE USER [GHCP_Diagnostics_User] FOR LOGIN [GHCP_Diagnostics] WITH DEFAULT_SCHEMA = [dbo];');
-        EXEC (N'ALTER ROLE [CopilotPerformanceReviewer] ADD MEMBER [GHCP_Diagnostics_User];');
+        EXEC (N'ALTER ROLE [CopilotPerformanceReviewer] ADD MEMBER [GHCP_Diagnostics];');
         EXEC (N'GRANT SELECT ON DATABASE::[DBAdmin] TO [CopilotPerformanceReviewer];');
         COMMIT TRANSACTION;
         INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
-        VALUES (@Step, N'CopilotPerformanceReviewer', N'SELECT', N'ADDED', N'Role, user, membership and SELECT are in place.', N'COMMITTED');
+        VALUES (@Step, N'CopilotPerformanceReviewer', N'SELECT', N'ADDED', N'Role, membership and SELECT are in place.', N'COMMITTED');
     END;
 END TRY
 BEGIN CATCH

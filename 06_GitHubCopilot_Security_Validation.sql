@@ -5,8 +5,9 @@
   Platform: SQL Server 2016+ / Azure SQL Managed Instance
 
   What it does
-    Switches to GHCP_Diagnostics and tests what that login can really do, including rights it
-    inherits from public. It grants, revokes and creates nothing.
+    Switches to the DBAdmin user GHCP_Diagnostics, the same way SSMS does, and tests what it can
+    really do, including rights it inherits from public. It also checks that DBAdmin is trusted
+    safely (script 02A). It grants, revokes and creates nothing.
 
   Results
     PASS     as designed
@@ -19,7 +20,7 @@
   @RunCaptureTest = 1 also runs each installed capture once, which saves rows and applies retention.
   @WriteAudit = 1 records the results in dbo.GitHubCopilotDeploymentAudit.
 
-  Requires: scripts 01-05 run live; sysadmin or CONTROL SERVER.
+  Requires: scripts 01-05 and 02A run live; sysadmin or CONTROL SERVER.
 */
 SET QUOTED_IDENTIFIER ON;
 SET ANSI_NULLS ON;
@@ -35,6 +36,8 @@ DECLARE @WriteAudit bit = 0;
 DECLARE @ExecutionID uniqueidentifier = NEWID();
 DECLARE @ScriptName nvarchar(256) = N'06_GitHubCopilot_Security_Validation.sql';
 DECLARE @Version nvarchar(20) = N'POC';
+DECLARE @CopilotUserId int, @SameNameUser int;
+DECLARE @Risks TABLE (PrincipalName nvarchar(256) NOT NULL, Reason nvarchar(400) NOT NULL);
 DECLARE @LoginId int, @StatePerm nvarchar(128) = N'VIEW SERVER STATE', @Db sysname, @Proc nvarchar(300), @SQL nvarchar(max);
 DECLARE @SessionsBefore int, @SessionsAfter int, @Reads int, @Writes int, @Runs int, @DbRights int;
 DECLARE @Started datetime, @Saved int, @ErrorText nvarchar(2048), @FailedCount int;
@@ -62,6 +65,13 @@ SELECT @LoginId = principal_id FROM sys.server_principals WHERE name = N'GHCP_Di
 IF @LoginId IS NULL
 BEGIN
     RAISERROR(N'[BLOCKED] GHCP_Diagnostics does not exist. Run scripts 02-05 first.', 16, 1);
+    RETURN;
+END;
+SELECT @CopilotUserId = u.principal_id FROM sys.database_principals u JOIN sys.server_principals l ON l.sid = u.sid
+WHERE u.name = N'GHCP_Diagnostics' AND l.principal_id = @LoginId;
+IF @CopilotUserId IS NULL
+BEGIN
+    RAISERROR(N'[BLOCKED] The GHCP_Diagnostics user is missing from DBAdmin. Run script 02 live first.', 16, 1);
     RETURN;
 END;
 -- The diagnostic tools script 03 grants. Keep the two lists the same.
@@ -101,15 +111,79 @@ WHERE s.is_linked = 1 AND l.local_principal_id = 0 AND l.uses_self_credential = 
 -- Groups that can use Copilot on this instance
 INSERT @Checks (Area, CheckName, Result, Details)
 SELECT N'Groups', p.name,
-       CASE WHEN p.type IN ('G','X') AND sp.state IN ('G','W') THEN N'INFO' ELSE N'WARNING' END,
-       CASE WHEN sp.state = 'D' THEN N'Explicitly denied.'
+       CASE WHEN p.type IN ('G','X') AND dp.state IN ('G','W') THEN N'INFO' ELSE N'WARNING' END,
+       CASE WHEN dp.state = 'D' THEN N'Explicitly denied.'
             WHEN p.type NOT IN ('G','X') THEN N'Has access but is not a group.'
             ELSE N'Can use Copilot on this instance.' END
+FROM sys.database_permissions dp
+JOIN sys.database_principals p ON p.principal_id = dp.grantee_principal_id
+WHERE dp.class = 4 AND dp.major_id = @CopilotUserId AND dp.permission_name = N'IMPERSONATE';
+INSERT @Checks (Area, CheckName, Result, Details)
+SELECT N'Old permission', p.name, N'WARNING', N'Still has IMPERSONATE on the login from the earlier design. It is not needed. Rerun script 02 for this group.'
 FROM sys.server_permissions sp
 JOIN sys.server_principals p ON p.principal_id = sp.grantee_principal_id
-WHERE sp.class = 101 AND sp.major_id = @LoginId AND sp.permission_name = N'IMPERSONATE';
+WHERE sp.class = 101 AND sp.major_id = @LoginId AND sp.permission_name = N'IMPERSONATE' AND sp.state IN ('G','W');
 IF NOT EXISTS (SELECT 1 FROM @Checks WHERE Area = N'Groups')
     INSERT @Checks VALUES (N'Groups', N'At least one group', N'WARNING', N'No group can use Copilot on this instance.');
+
+---------------------------------------------------------------------------------------
+-- 1b. DBAdmin trust (script 02A)
+---------------------------------------------------------------------------------------
+INSERT @Checks (Area, CheckName, Result, Details)
+SELECT N'DBAdmin trust', N'TRUSTWORTHY is on', CASE WHEN is_trustworthy_on = 1 THEN N'PASS' ELSE N'FAIL' END,
+       CASE WHEN is_trustworthy_on = 1 THEN N'Needed for server-wide access. Security must approve it before production.'
+            ELSE N'Copilot has no server-wide access. Rerun script 02A. A restore or attach turns this off.' END
+FROM sys.databases WHERE name = N'DBAdmin';
+INSERT @Checks (Area, CheckName, Result, Details)
+SELECT N'DBAdmin trust', N'Owner is the limited login',
+       CASE WHEN l.name = N'DBAdmin_Owner' AND l.type = 'S' AND l.is_disabled = 1
+                 AND NOT EXISTS (SELECT 1 FROM sys.server_role_members WHERE member_principal_id = l.principal_id)
+                 AND NOT EXISTS (SELECT 1 FROM sys.server_permissions WHERE grantee_principal_id = l.principal_id AND state IN ('G','W')
+                                 AND permission_name NOT IN (N'CONNECT SQL', N'AUTHENTICATE SERVER')) THEN N'PASS' ELSE N'FAIL' END,
+       N'Owner: ' + ISNULL(l.name, N'unknown') + N'. It must be DBAdmin_Owner: disabled, in no server role, with only AUTHENTICATE SERVER.'
+FROM sys.databases d LEFT JOIN sys.server_principals l ON l.sid = d.owner_sid
+WHERE d.name = N'DBAdmin';
+
+-- Powerful rights in DBAdmin held by anyone except a sysadmin. Script 02A has the same check. Keep the two the same.
+;WITH PowerRoles AS
+(
+    SELECT principal_id, CONVERT(nvarchar(256), name) AS Via FROM sys.database_principals
+    WHERE type = 'R' AND name IN (N'db_owner', N'db_securityadmin', N'db_accessadmin', N'db_ddladmin')
+    UNION ALL
+    SELECT rm.member_principal_id, pr.Via
+    FROM sys.database_role_members rm
+    JOIN PowerRoles pr ON pr.principal_id = rm.role_principal_id
+    JOIN sys.database_principals m ON m.principal_id = rm.member_principal_id AND m.type = 'R'
+)
+INSERT @Risks (PrincipalName, Reason)
+SELECT x.PrincipalName, x.Reason
+FROM
+(
+    SELECT p.name AS PrincipalName, p.sid, N'is a member of ' + pr.Via AS Reason
+    FROM sys.database_role_members rm
+    JOIN PowerRoles pr ON pr.principal_id = rm.role_principal_id
+    JOIN sys.database_principals p ON p.principal_id = rm.member_principal_id
+    WHERE p.type <> 'R' AND p.name <> N'dbo'
+    UNION
+    SELECT g.name, g.sid, N'has ' + dp.permission_name COLLATE DATABASE_DEFAULT
+           + CASE dp.class WHEN 4 THEN N' on ' + ISNULL(USER_NAME(dp.major_id), N'a user or role') ELSE N' on the database' END
+    FROM sys.database_permissions dp
+    JOIN sys.database_principals g ON g.principal_id = dp.grantee_principal_id
+    WHERE dp.state IN ('G','W') AND g.name <> N'dbo'
+      AND ((dp.class = 0 AND dp.permission_name IN (N'CONTROL', N'ALTER', N'TAKE OWNERSHIP', N'ALTER ANY USER', N'CREATE USER',
+                N'ALTER ANY ROLE', N'ALTER ANY APPLICATION ROLE', N'ALTER ANY ASSEMBLY', N'CREATE ASSEMBLY'))
+           OR (dp.class = 4 AND dp.permission_name IN (N'CONTROL', N'ALTER', N'IMPERSONATE', N'TAKE OWNERSHIP')
+               -- approved groups are meant to have this one
+               AND NOT (dp.permission_name = N'IMPERSONATE' AND dp.state = 'G' AND g.type IN ('G','X')
+                        AND dp.major_id = DATABASE_PRINCIPAL_ID(N'GHCP_Diagnostics'))))
+) x
+-- A sysadmin already has these rights, so nothing is gained
+WHERE CASE WHEN SUSER_SNAME(x.sid) IS NULL THEN 0 ELSE ISNULL(IS_SRVROLEMEMBER('sysadmin', SUSER_SNAME(x.sid)), 0) END = 0;
+INSERT @Checks (Area, CheckName, Result, Details)
+SELECT N'DBAdmin trust', LEFT(N'Powerful rights: ' + PrincipalName, 200), N'FAIL', PrincipalName + N' ' + Reason + N'. With TRUSTWORTHY on, this could lead to sysadmin rights.'
+FROM @Risks;
+IF NOT EXISTS (SELECT 1 FROM @Risks)
+    INSERT @Checks VALUES (N'DBAdmin trust', N'Only sysadmins have powerful rights', N'PASS', NULL);
 
 ---------------------------------------------------------------------------------------
 -- 2. Constitution coverage
@@ -127,12 +201,15 @@ OPEN CoverCursor;
 FETCH NEXT FROM CoverCursor INTO @Db;
 WHILE @@FETCH_STATUS = 0
 BEGIN
-    SET @Constitution = NULL;
+    SELECT @Constitution = NULL, @SameNameUser = NULL;
     SET @Proc = QUOTENAME(@Db) + N'.sys.sp_executesql';
     BEGIN TRY
         EXEC @Proc N'SELECT @v = CONVERT(nvarchar(max), value) FROM sys.extended_properties
-                     WHERE class = 0 AND name = N''CONSTITUTION.md'';',
-             N'@v nvarchar(max) OUTPUT', @v = @Constitution OUTPUT;
+                     WHERE class = 0 AND name = N''CONSTITUTION.md'';
+                     SET @u = DATABASE_PRINCIPAL_ID(N''GHCP_Diagnostics'');',
+             N'@v nvarchar(max) OUTPUT, @u int OUTPUT', @v = @Constitution OUTPUT, @u = @SameNameUser OUTPUT;
+        IF @Db <> N'DBAdmin' AND @SameNameUser IS NOT NULL
+            INSERT @Checks VALUES (N'Constitution', @Db, N'WARNING', N'Has a user named GHCP_Diagnostics, so Copilot may be able to run here. This package creates that user only in DBAdmin.');
         INSERT @Checks (Area, CheckName, Result, Details)
         VALUES (N'Constitution', @Db,
             CASE WHEN @Constitution LIKE N'%agentExecuteAsUser: GHCP[_]Diagnostics%' THEN N'PASS'
@@ -140,7 +217,8 @@ BEGIN
                  WHEN @Db = N'tempdb' OR CONVERT(nvarchar(30), DATABASEPROPERTYEX(@Db, 'Updateability')) = N'READ_ONLY' THEN N'WARNING'
                  ELSE N'FAIL' END,
             CASE WHEN @Constitution IS NULL THEN N'Not covered. Copilot runs with the user''s own permissions here. Rerun script 05.'
-                 WHEN @Constitution LIKE N'%agentExecuteAsUser: GHCP[_]Diagnostics%' THEN N'Covered.'
+                 WHEN @Constitution LIKE N'%agentExecuteAsUser: GHCP[_]Diagnostics%'
+                      THEN CASE WHEN @Db = N'DBAdmin' THEN N'Covered. Copilot works here.' ELSE N'Covered. Copilot is blocked here.' END
                  ELSE N'Has a constitution that does not use GHCP_Diagnostics.' END);
     END TRY
     BEGIN CATCH
@@ -152,12 +230,12 @@ END;
 CLOSE CoverCursor; DEALLOCATE CoverCursor;
 
 ---------------------------------------------------------------------------------------
--- 3. Effective permissions, tested as GHCP_Diagnostics
+-- 3. Effective permissions, tested as the DBAdmin user GHCP_Diagnostics
 ---------------------------------------------------------------------------------------
 SELECT @SessionsBefore = COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1;
 SET @Started = GETDATE();
 BEGIN TRY
-    EXECUTE AS LOGIN = N'GHCP_Diagnostics';
+    EXECUTE AS USER = N'GHCP_Diagnostics';      -- what SSMS does
 
     INSERT @Checks (Area, CheckName, Result, Details)
     SELECT N'Server: allowed', v.P, CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, v.P) = 1 THEN N'PASS' ELSE N'FAIL' END, NULL

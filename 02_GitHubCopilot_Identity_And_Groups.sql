@@ -8,15 +8,18 @@
 
   What it does
     1. Creates the login GHCP_Diagnostics once per instance. It is disabled, so nobody can
-       sign in with it. Copilot runs as this login through impersonation. Its random
-       password is never shown or saved.
+       sign in with it. Its random password is never shown or saved.
        It is created with the same ID (SID) on every server. Script 05 adds a user for it in
        each database, and matching IDs keep that user working after an availability group
        failover or a restore to another server. The SID is not a secret.
-    2. For every group listed below, checks each item and adds only what is missing:
+    2. Creates the DBAdmin user GHCP_Diagnostics for that login. The names must match, because
+       SSMS switches Copilot with EXECUTE AS USER = 'GHCP_Diagnostics'. If an earlier run named
+       the user GHCP_Diagnostics_User, it is renamed.
+    3. For every group listed below, checks each item and adds only what is missing:
          - the group's login on this instance
          - the group's user in DBAdmin
-         - IMPERSONATE on GHCP_Diagnostics
+         - IMPERSONATE on the DBAdmin user GHCP_Diagnostics
+       It also removes IMPERSONATE on the login, which an earlier design granted.
        Groups that are already on the instance and are not listed are left alone.
 
   What it does not do
@@ -63,6 +66,7 @@ DECLARE @Major int = TRY_CONVERT(int, SERVERPROPERTY('ProductMajorVersion'));
 DECLARE @SQL nvarchar(max), @Password nvarchar(128);
 DECLARE @ErrorNumber int, @ErrorText nvarchar(2048), @FailedCount int;
 DECLARE @Group sysname, @GroupId int, @GroupType char(1), @GroupSid varbinary(85);
+DECLARE @CopilotUser sysname, @CopilotUserId int, @GroupUserId int;
 DECLARE @UserName sysname, @PermState char(1), @Step nvarchar(200), @Hint nvarchar(2048);
 
 -- Results are held in a table variable because it keeps its rows after a rollback.
@@ -138,9 +142,47 @@ BEGIN CATCH
 END CATCH;
 
 ---------------------------------------------------------------------------------------
--- 2. Each group. One failing group does not stop the others.
+-- 2. The Copilot user in DBAdmin
 ---------------------------------------------------------------------------------------
 IF @WhatIf = 1 OR @CopilotPrincipalId IS NOT NULL
+BEGIN TRY
+    SET @Step = N'Copilot user in DBAdmin';
+    SELECT @CopilotUser = u.name FROM sys.database_principals u
+    WHERE u.sid = (SELECT sid FROM sys.server_principals WHERE principal_id = @CopilotPrincipalId);
+    IF @CopilotUser IS NOT NULL AND @CopilotUser NOT IN (N'GHCP_Diagnostics', N'GHCP_Diagnostics_User')
+        THROW 51210, N'The Copilot login is already mapped to a different DBAdmin user. Review it first.', 1;
+    IF ISNULL(@CopilotUser, N'') <> N'GHCP_Diagnostics' AND DATABASE_PRINCIPAL_ID(N'GHCP_Diagnostics') IS NOT NULL
+        THROW 51211, N'DBAdmin has a GHCP_Diagnostics user that belongs to another login or to none. Remove it first.', 1;
+
+    IF @CopilotUser = N'GHCP_Diagnostics'
+        INSERT @Log (StepName, TargetPrincipal, Status, Details, TransactionOutcome)
+        VALUES (@Step, @CopilotLogin, N'EXISTS', N'User already in place.', N'NONE');
+    ELSE IF @WhatIf = 1
+        INSERT @Log (StepName, TargetPrincipal, Status, Details, TransactionOutcome)
+        VALUES (@Step, @CopilotLogin, N'WOULD_ADD', CASE WHEN @CopilotUser IS NULL THEN N'Would create the user.' ELSE N'Would rename GHCP_Diagnostics_User to GHCP_Diagnostics.' END, N'NONE');
+    ELSE
+    BEGIN
+        IF @CopilotUser IS NULL
+            EXEC (N'CREATE USER [GHCP_Diagnostics] FOR LOGIN [GHCP_Diagnostics] WITH DEFAULT_SCHEMA = [dbo];');
+        ELSE
+            EXEC (N'ALTER USER [GHCP_Diagnostics_User] WITH NAME = [GHCP_Diagnostics];');
+        INSERT @Log (StepName, TargetPrincipal, Status, Details, TransactionOutcome)
+        VALUES (@Step, @CopilotLogin, N'ADDED', CASE WHEN @CopilotUser IS NULL THEN N'User created.' ELSE N'Renamed from GHCP_Diagnostics_User. Its permissions are unchanged.' END, N'COMMITTED');
+    END;
+    SELECT @CopilotUserId = u.principal_id FROM sys.database_principals u
+    WHERE u.sid = (SELECT sid FROM sys.server_principals WHERE principal_id = @CopilotPrincipalId);
+END TRY
+BEGIN CATCH
+    SET @ErrorNumber = ERROR_NUMBER(); SET @ErrorText = ERROR_MESSAGE();
+    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+    INSERT @Log (StepName, TargetPrincipal, Status, Details, ErrorNumber, TransactionOutcome)
+    VALUES (@Step, @CopilotLogin, N'FAILED', @ErrorText, @ErrorNumber, N'ROLLED_BACK');
+END CATCH;
+
+---------------------------------------------------------------------------------------
+-- 3. Each group. One failing group does not stop the others.
+---------------------------------------------------------------------------------------
+IF @WhatIf = 1 OR @CopilotUserId IS NOT NULL
 BEGIN
     DECLARE GroupCursor CURSOR LOCAL STATIC FORWARD_ONLY FOR
         SELECT LTRIM(RTRIM(GroupName)) FROM @Groups ORDER BY GroupName;
@@ -149,9 +191,9 @@ BEGIN
     WHILE @@FETCH_STATUS = 0
     BEGIN
         SELECT @GroupId = NULL, @GroupType = NULL, @GroupSid = NULL, @UserName = NULL,
-               @PermState = NULL;
+               @PermState = NULL, @GroupUserId = NULL;
         BEGIN TRY
-            -- 2a. Login
+            -- 3a. Login
             SET @Step = N'Group login';
             SELECT @GroupId = principal_id, @GroupType = type, @GroupSid = sid
             FROM sys.server_principals WHERE name = @Group;
@@ -198,7 +240,7 @@ BEGIN
                 VALUES (@Step, @Group, N'ADDED', N'Login created.', N'COMMITTED');
             END;
 
-            -- 2b. User in DBAdmin (matched on SID, so a renamed user is still recognised).
+            -- 3b. User in DBAdmin (matched on SID, so a renamed user is still recognised).
             --     An Entra user made from a login can have 2 extra bytes on its SID, so only
             --     the first 16 are compared for Entra groups.
             SET @Step = N'Group user in DBAdmin';
@@ -220,16 +262,18 @@ BEGIN
             BEGIN
                 SET @SQL = N'CREATE USER ' + QUOTENAME(@Group) + N' FOR LOGIN ' + QUOTENAME(@Group) + N';';
                 EXEC sys.sp_executesql @SQL;
+                SET @UserName = @Group;
                 INSERT @Log (StepName, TargetPrincipal, Status, Details, TransactionOutcome)
                 VALUES (@Step, @Group, N'ADDED', N'User created. It can connect to DBAdmin and has no other rights.', N'COMMITTED');
             END;
 
-            -- 2c. IMPERSONATE on the Copilot login
-            SET @Step = N'Impersonate Copilot login';
+            -- 3c. IMPERSONATE on the Copilot user in DBAdmin
+            SET @Step = N'Impersonate Copilot user';
+            SELECT @GroupUserId = principal_id FROM sys.database_principals WHERE name = @UserName;
             SELECT @PermState = MAX(CASE WHEN state = 'D' THEN 'Z' ELSE state END)  -- a DENY outranks a GRANT
-            FROM sys.server_permissions
-            WHERE class = 101 AND major_id = @CopilotPrincipalId
-              AND grantee_principal_id = @GroupId AND permission_name = N'IMPERSONATE';
+            FROM sys.database_permissions
+            WHERE class = 4 AND major_id = @CopilotUserId
+              AND grantee_principal_id = @GroupUserId AND permission_name = N'IMPERSONATE';
             IF @PermState = 'Z'
                 THROW 51205, N'This group has an explicit DENY on IMPERSONATE. Remove the DENY deliberately before granting.', 1;
 
@@ -238,14 +282,28 @@ BEGIN
                 VALUES (@Step, @Group, N'IMPERSONATE', N'EXISTS', N'Permission already granted.', N'NONE');
             ELSE IF @WhatIf = 1
                 INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
-                VALUES (@Step, @Group, N'IMPERSONATE', N'WOULD_ADD', N'Would grant IMPERSONATE on GHCP_Diagnostics.', N'NONE');
+                VALUES (@Step, @Group, N'IMPERSONATE', N'WOULD_ADD', N'Would grant IMPERSONATE on the DBAdmin user GHCP_Diagnostics.', N'NONE');
             ELSE
             BEGIN
-                -- Server-level grants must be issued from master.
-                SET @SQL = N'GRANT IMPERSONATE ON LOGIN::[GHCP_Diagnostics] TO ' + QUOTENAME(@Group) + N';';
-                EXEC master.sys.sp_executesql @SQL;
+                SET @SQL = N'GRANT IMPERSONATE ON USER::[GHCP_Diagnostics] TO ' + QUOTENAME(@UserName) + N';';
+                EXEC sys.sp_executesql @SQL;
                 INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
-                VALUES (@Step, @Group, N'IMPERSONATE', N'ADDED', N'Granted on GHCP_Diagnostics.', N'COMMITTED');
+                VALUES (@Step, @Group, N'IMPERSONATE', N'ADDED', N'Granted on the DBAdmin user GHCP_Diagnostics.', N'COMMITTED');
+            END;
+
+            -- 3d. The earlier design granted IMPERSONATE on the login. It is no longer needed.
+            IF EXISTS (SELECT 1 FROM sys.server_permissions WHERE class = 101 AND major_id = @CopilotPrincipalId
+                       AND grantee_principal_id = @GroupId AND permission_name = N'IMPERSONATE' AND state IN ('G','W'))
+            BEGIN
+                SET @Step = N'Old login permission';
+                IF @WhatIf = 0
+                BEGIN
+                    SET @SQL = N'REVOKE IMPERSONATE ON LOGIN::[GHCP_Diagnostics] FROM ' + QUOTENAME(@Group) + N' CASCADE;';
+                    EXEC master.sys.sp_executesql @SQL;      -- server-level changes are made from master
+                END;
+                INSERT @Log (StepName, TargetPrincipal, PermissionName, Status, Details, TransactionOutcome)
+                VALUES (@Step, @Group, N'IMPERSONATE', CASE WHEN @WhatIf = 1 THEN N'WOULD_REMOVE' ELSE N'REMOVED' END,
+                        N'IMPERSONATE on the login is not used any more.', CASE WHEN @WhatIf = 1 THEN N'NONE' ELSE N'COMMITTED' END);
             END;
         END TRY
         BEGIN CATCH
@@ -260,7 +318,7 @@ BEGIN
 END;
 
 ---------------------------------------------------------------------------------------
--- 3. Report and audit
+-- 4. Report and audit
 ---------------------------------------------------------------------------------------
 SELECT StepName, TargetPrincipal, PermissionName, Status, Details, ErrorNumber FROM @Log ORDER BY LogID;
 IF @WhatIf = 0

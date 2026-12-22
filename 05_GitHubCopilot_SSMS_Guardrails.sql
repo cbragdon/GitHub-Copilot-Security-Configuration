@@ -6,9 +6,14 @@
 
   What it does
     Stores CONSTITUTION.md as a database extended property. SSMS reads it and runs Copilot's
-    queries as GHCP_Diagnostics instead of the signed-in user.
+    queries as the database user GHCP_Diagnostics instead of the signed-in user.
 
-    It also adds GHCP_Diagnostics_User to each database, with SELECT on one system view:
+    That user exists only in DBAdmin, so COPILOT WORKS ONLY FROM DBADMIN. In every other
+    database the switch fails and Copilot cannot run queries there, which is intended.
+    People connect to DBAdmin and name the database they are asking about.
+
+    It also adds a user with a different name, GHCP_Diagnostics_User, to each other database,
+    with SELECT on one system view:
     sys.sql_expression_dependencies. That view lists which objects refer to each other. It
     holds no table data. usp_IndexAnalysis and sp_BlitzIndex use it. master, msdb and tempdb
     are left out of this part, and model is included so that new databases get it too.
@@ -22,8 +27,9 @@
     In a database without it, Copilot would run with the user's own permissions.
 
   What this means for people on the instance
-    - Copilot runs as the restricted login for everyone, including DBAs and sysadmins.
+    - Copilot runs as the restricted user for everyone, including DBAs and sysadmins.
     - Anyone who is not in an approved group and not sysadmin cannot use Copilot at all.
+    - Nobody, including sysadmins, can use Copilot in a database other than DBAdmin.
 
   Databases added later
     - CREATE DATABASE copies model, so new databases should get the setting automatically.
@@ -33,9 +39,9 @@
 
   An existing constitution that this package did not write is never overwritten.
   Availability groups: run on the primary. The property travels with the database, but the
-  login does not, so scripts 01-04 must be run on every replica.
+  login does not, so scripts 01-04 and 02A must be run on every replica.
 
-  Requires: scripts 01-04 run live; ALTER permission in each target database.
+  Requires: scripts 01-04 and 02A run live; ALTER permission in each target database.
   Default : @WhatIf = 1 (preview, no changes). Safe to rerun.
 */
 SET QUOTED_IDENTIFIER ON;
@@ -62,6 +68,7 @@ DECLARE @Version nvarchar(20) = N'POC';
 DECLARE @Db sysname, @Proc nvarchar(300), @SQL nvarchar(max), @Current nvarchar(max);
 DECLARE @ErrorNumber int, @ErrorText nvarchar(2048), @FailedCount int;
 DECLARE @LoginSid varbinary(85) = (SELECT sid FROM sys.server_principals WHERE name = N'GHCP_Diagnostics');
+DECLARE @UserHere sysname;     -- the name this package uses in the current database
 DECLARE @DbUser sysname, @Orphan bit, @HasView bit, @HasRead bit;
 DECLARE @Log TABLE
 (
@@ -84,24 +91,27 @@ agentExecuteAsUser: GHCP_Diagnostics
 ## Purpose
 Investigate blocking and slow processing with read-only diagnostics.
 
+## Where to work
+- Connect only to DBAdmin. You are blocked in every other database on this server.
+- To ask about another database, stay in DBAdmin and name it in the tool''s database parameter or a three-part name. Never use USE.
+
 ## Capturing current activity
 - To see what is running or blocked now, run: EXEC DBAdmin.dbo.usp_GHCP_CaptureWhoIsActive;
-- It returns the current activity and saves it in DBAdmin.dbo.WhoIsActiveCapture.
-- Run it only when the user asks to investigate a problem.
-- One capture is a single moment. If slow processing needs more, ask the user before taking another.
+- It returns the activity and saves it in DBAdmin.dbo.WhoIsActiveCapture.
+- Run it only when the user asks to investigate a problem. Ask before taking another.
 - To revisit earlier results, query DBAdmin.dbo.WhoIsActiveCapture and filter on collection_time.
 
 ## Saving a performance check
-- To save sp_BlitzFirst results, run: EXEC DBAdmin.dbo.usp_GHCP_CaptureBlitzFirst; (optional, may not be installed)
+- To save sp_BlitzFirst results, run: EXEC DBAdmin.dbo.usp_GHCP_CaptureBlitzFirst; (may not be installed)
 - It saves to BlitzFirst, BlitzFirst_WaitStats, BlitzFirst_FileStats and BlitzFirst_PerfmonStats in DBAdmin.dbo. Rows from one run share a CheckDate.
-- Wait and file values are totals since the last restart. Compare two runs to see what changed between them.
+- Wait and file values are totals since the last restart. Compare two runs to see what changed.
 
 ## Other approved tools, all in DBAdmin.dbo
 - sp_Blitz: overall health check of the instance
 - sp_BlitzFirst: what is slow right now, without saving it
 - sp_BlitzCache, sp_QuickieCache: most expensive queries in the plan cache
 - sp_QuickieStore: query history from Query Store in one database
-- sp_BlitzIndex, usp_IndexAnalysis: index problems and recommendations. Always set @DatabaseName, and @TableName when the question is about one table. Read the notes they return about skipped checks and tell the user. A check that was skipped is not a pass.
+- sp_BlitzIndex, usp_IndexAnalysis: index problems and recommendations. Always set @DatabaseName, and @TableName when the question is about one table. Report any skipped checks to the user. Skipped is not a pass.
 - usp_ParameterSniffingDiagnostic: parameter sniffing in stored procedures. Set @DatabaseName and @AIPromptIncludePlanXml = 0.
 - usp_TippingPointAnalysis: where a query changes from an index seek to a scan. Set @DatabaseName and one of @ObjectName or @QueryId.
 - usp_FindTimeoutStatementsNQueryStore: statements that timed out, from Query Store
@@ -109,20 +119,19 @@ Investigate blocking and slow processing with read-only diagnostics.
 - sp_HealthParser: waits, blocking and errors from the system_health session
 - sp_BlitzAnalysis: findings from saved sp_BlitzFirst runs. Set @OutputDatabaseName to DBAdmin.
 - sp_WhoIsActive: current activity without saving it
-- sp_ineachdb: runs one read-only query in several databases. Show the user the full command first, and limit it to the databases needed.
+- sp_ineachdb: runs one read-only query in several databases. Show the user the full command first.
 
 ## Built-in SSMS tools
-- The tools built into SSMS are allowed too, under the same rules.
+- The tools built into SSMS are allowed too, from DBAdmin and under the same rules. Do not open or use a query editor to run SQL.
 - If an estimated plan is blocked, use a stored plan from Query Store or the plan cache. If there is none, ask the user to attach one.
 
 ## Using the tools
-- Choose the tool that fits the question. Do not run them all.
-- Limit the work: name one database or a short time range where the tool allows it.
+- Choose the tool that fits the question, and limit it to one database or a short time range.
 - Do not use parameters that save output to a table or another server, or that call an AI service.
-- Give index and configuration changes as recommendations for a person to review. Do not apply them.
+- Give changes as recommendations for a person to review. Do not apply them.
 
 ## Rules
-- Do not try to read application tables. Only tables in DBAdmin can be read. Statistics details for other tables are unavailable, so report them as not checked.
+- Do not try to read application tables. Only tables in DBAdmin can be read. Statistics details for other tables are unavailable: report them as not checked.
 - Do not run DDL, INSERT, UPDATE, DELETE, MERGE, KILL, DBCC or configuration changes.
 - Never use EXECUTE AS or REVERT, and never try to change the execution identity.
 - If permission is denied, stop and report it. Do not look for another way.
@@ -142,10 +151,15 @@ BEGIN
     RAISERROR(N'[BLOCKED] The Copilot login or capture procedure is missing. Run scripts 02-04 live first.', 16, 1);
     RETURN;
 END;
-IF NOT EXISTS (SELECT 1 FROM sys.server_permissions sp JOIN sys.server_principals c ON c.principal_id = sp.major_id
-               WHERE sp.class = 101 AND sp.permission_name = N'IMPERSONATE' AND sp.state IN ('G','W') AND c.name = N'GHCP_Diagnostics')
+IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = N'DBAdmin' AND is_trustworthy_on = 1)
 BEGIN
-    RAISERROR(N'[BLOCKED] No group can use the Copilot login yet, so this script would stop Copilot for everyone except sysadmins. Run script 02 live and check that IMPERSONATE was granted.', 16, 1);
+    RAISERROR(N'[BLOCKED] DBAdmin is not trusted, so Copilot would have no server-wide access. Run script 02A live first.', 16, 1);
+    RETURN;
+END;
+IF NOT EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 4 AND permission_name = N'IMPERSONATE' AND state IN ('G','W')
+               AND major_id = DATABASE_PRINCIPAL_ID(N'GHCP_Diagnostics'))
+BEGIN
+    RAISERROR(N'[BLOCKED] No group can use the Copilot user yet, so this script would stop Copilot for everyone except sysadmins. Run script 02 live and check that IMPERSONATE was granted.', 16, 1);
     RETURN;
 END;
 SET @Text = REPLACE(@Text, NCHAR(13), N'');     -- same text whatever line endings the file has
@@ -183,22 +197,23 @@ BEGIN
             -- Part 1: the user and its read access
             IF @Db NOT IN (N'master', N'msdb', N'tempdb')
             BEGIN TRY
+                SET @UserHere = CASE WHEN @Db = N'DBAdmin' THEN N'GHCP_Diagnostics' ELSE N'GHCP_Diagnostics_User' END;
                 SELECT @DbUser = NULL, @Orphan = 0, @HasView = 0, @HasRead = 0;
                 EXEC @Proc N'
                     SELECT @u = name FROM sys.database_principals WHERE sid = @s;
-                    IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N''GHCP_Diagnostics_User'' AND (sid IS NULL OR sid <> @s))
+                    IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = @un AND (sid IS NULL OR sid <> @s))
                         SET @o = 1;
                     IF EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND permission_name = N''SELECT'' AND state IN (''G'',''W'')
                                AND major_id = OBJECT_ID(N''sys.sql_expression_dependencies'')
-                               AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N''GHCP_Diagnostics_User''))
+                               AND grantee_principal_id = DATABASE_PRINCIPAL_ID(@un))
                         SET @v = 1;
                     IF EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 0 AND permission_name = N''SELECT'' AND state IN (''G'',''W'')
-                               AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N''GHCP_Diagnostics_User''))
+                               AND grantee_principal_id = DATABASE_PRINCIPAL_ID(@un))
                         SET @r = 1;',
-                    N'@s varbinary(85), @u sysname OUTPUT, @o bit OUTPUT, @v bit OUTPUT, @r bit OUTPUT',
-                    @s = @LoginSid, @u = @DbUser OUTPUT, @o = @Orphan OUTPUT, @v = @HasView OUTPUT, @r = @HasRead OUTPUT;
-                IF @DbUser IS NOT NULL AND @DbUser <> N'GHCP_Diagnostics_User'
-                    THROW 51510, N'GHCP_Diagnostics is already mapped to a different user in this database. Review it first.', 1;
+                    N'@s varbinary(85), @un sysname, @u sysname OUTPUT, @o bit OUTPUT, @v bit OUTPUT, @r bit OUTPUT',
+                    @s = @LoginSid, @un = @UserHere, @u = @DbUser OUTPUT, @o = @Orphan OUTPUT, @v = @HasView OUTPUT, @r = @HasRead OUTPUT;
+                IF @DbUser IS NOT NULL AND @DbUser <> @UserHere
+                    THROW 51510, N'The Copilot login is mapped to a user with an unexpected name in this database. In DBAdmin, run script 02. Elsewhere, review that user first.', 1;
 
                 IF @DbUser IS NOT NULL AND @HasView = 1
                     INSERT @Log (DatabaseName, StepName, Status, Details, TransactionOutcome)
@@ -208,9 +223,9 @@ BEGIN
                     VALUES (@Db, N'User and access', N'WOULD_ADD', N'Would add the user if missing, and grant SELECT on sys.sql_expression_dependencies.', N'NONE');
                 ELSE
                 BEGIN
-                    SET @SQL = CASE WHEN @Orphan = 1 THEN N'ALTER USER [GHCP_Diagnostics_User] WITH LOGIN = [GHCP_Diagnostics];'
-                                    WHEN @DbUser IS NULL THEN N'CREATE USER [GHCP_Diagnostics_User] FOR LOGIN [GHCP_Diagnostics];' ELSE N'' END
-                             + N' GRANT SELECT ON OBJECT::sys.sql_expression_dependencies TO [GHCP_Diagnostics_User];';
+                    SET @SQL = CASE WHEN @Orphan = 1 THEN N'ALTER USER ' + QUOTENAME(@UserHere) + N' WITH LOGIN = [GHCP_Diagnostics];'
+                                    WHEN @DbUser IS NULL THEN N'CREATE USER ' + QUOTENAME(@UserHere) + N' FOR LOGIN [GHCP_Diagnostics];' ELSE N'' END
+                             + N' GRANT SELECT ON OBJECT::sys.sql_expression_dependencies TO ' + QUOTENAME(@UserHere) + N';';
                     BEGIN TRANSACTION;
                     EXEC @Proc @SQL;
                     COMMIT TRANSACTION;
