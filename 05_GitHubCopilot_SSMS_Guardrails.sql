@@ -142,6 +142,12 @@ BEGIN
     RAISERROR(N'[BLOCKED] The Copilot login or capture procedure is missing. Run scripts 02-04 live first.', 16, 1);
     RETURN;
 END;
+IF NOT EXISTS (SELECT 1 FROM sys.server_permissions sp JOIN sys.server_principals c ON c.principal_id = sp.major_id
+               WHERE sp.class = 101 AND sp.permission_name = N'IMPERSONATE' AND sp.state IN ('G','W') AND c.name = N'GHCP_Diagnostics')
+BEGIN
+    RAISERROR(N'[BLOCKED] No group can use the Copilot login yet, so this script would stop Copilot for everyone except sysadmins. Run script 02 live and check that IMPERSONATE was granted.', 16, 1);
+    RETURN;
+END;
 SET @Text = REPLACE(@Text, NCHAR(13), N'');     -- same text whatever line endings the file has
 IF DATALENGTH(@Text) > 7500                     -- extended property limit
 BEGIN
@@ -266,7 +272,14 @@ IF @WhatIf = 0
     FROM @Log ORDER BY LogID;
 SELECT @FailedCount = COUNT(*) FROM @Log WHERE Status = N'FAILED';
 IF @FailedCount > 0
+BEGIN
+    DECLARE @FailText nvarchar(max) = N'';     -- the reasons, so the Messages tab is enough on its own
+    SELECT @FailText = @FailText + N'[FAILED] ' + StepName + N' | ' + ISNULL(DatabaseName, N'') + N' | '
+                     + ISNULL(N'Msg ' + CONVERT(nvarchar(10), ErrorNumber) + N': ', N'') + ISNULL(Details, N'') + NCHAR(13) + NCHAR(10)
+    FROM @Log WHERE Status = N'FAILED' ORDER BY LogID;
+    PRINT @FailText;
     RAISERROR(N'[FAILED] %d item(s) failed. Review the results.', 16, 1, @FailedCount);
+END
 ELSE
     RAISERROR(N'[SUCCESS] Script 05 finished (WhatIf=%d).', 0, 1, @WhatIfInt) WITH NOWAIT;
 GO

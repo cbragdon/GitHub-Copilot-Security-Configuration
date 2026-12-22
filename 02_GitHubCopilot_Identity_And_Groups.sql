@@ -63,7 +63,7 @@ DECLARE @Major int = TRY_CONVERT(int, SERVERPROPERTY('ProductMajorVersion'));
 DECLARE @SQL nvarchar(max), @Password nvarchar(128);
 DECLARE @ErrorNumber int, @ErrorText nvarchar(2048), @FailedCount int;
 DECLARE @Group sysname, @GroupId int, @GroupType char(1), @GroupSid varbinary(85);
-DECLARE @UserName sysname, @PermState char(1), @Step nvarchar(200);
+DECLARE @UserName sysname, @PermState char(1), @Step nvarchar(200), @Hint nvarchar(2048);
 
 -- Results are held in a table variable because it keeps its rows after a rollback.
 DECLARE @Log TABLE
@@ -160,8 +160,19 @@ BEGIN
                 THROW 51200, N'A blank group name was supplied.', 1;
             IF @GroupId IS NOT NULL AND @GroupType NOT IN ('G','X')
                 THROW 51201, N'This name exists on the instance but is not an AD or Entra group.', 1;
-            IF @GroupId IS NULL AND CHARINDEX(N'\', @Group) = 0 AND @Edition <> 8 AND @Major < 16
-                THROW 51202, N'No domain in the name. On this version use DOMAIN\GroupName.', 1;
+            IF @GroupId IS NULL AND CHARINDEX(N'\', @Group) = 0 AND @Edition <> 8
+            BEGIN
+                -- The same group may already be here under its full Windows name. Suggest it.
+                SET @Hint = NULL;
+                SELECT TOP (1) @Hint = name FROM sys.server_principals
+                WHERE type = 'G' AND RIGHT(name, LEN(@Group) + 1) = N'\' + @Group ORDER BY name;
+                IF @Hint IS NOT NULL OR @Major < 16
+                BEGIN
+                    SET @Hint = N'The domain is missing from the group name. In SETTINGS, use '
+                              + ISNULL(N'the name already on this instance: ' + @Hint, N'DOMAIN\' + @Group + N', with your own domain') + N'.';
+                    THROW 51202, @Hint, 1;
+                END;
+            END;
 
             IF @GroupId IS NOT NULL
                 INSERT @Log (StepName, TargetPrincipal, Status, Details, TransactionOutcome)
@@ -187,10 +198,16 @@ BEGIN
                 VALUES (@Step, @Group, N'ADDED', N'Login created.', N'COMMITTED');
             END;
 
-            -- 2b. User in DBAdmin (matched on SID, so a renamed user is still recognised)
+            -- 2b. User in DBAdmin (matched on SID, so a renamed user is still recognised).
+            --     An Entra user made from a login can have 2 extra bytes on its SID, so only
+            --     the first 16 are compared for Entra groups.
             SET @Step = N'Group user in DBAdmin';
-            SELECT @UserName = name FROM sys.database_principals WHERE sid = @GroupSid;
-            IF @UserName IS NULL AND EXISTS (SELECT 1 FROM sys.database_principals WHERE name = @Group)
+            SELECT @UserName = name FROM sys.database_principals
+            WHERE sid = @GroupSid OR (@GroupType = 'X' AND type = 'X' AND SUBSTRING(sid, 1, 16) = SUBSTRING(@GroupSid, 1, 16));
+            IF @GroupId IS NULL AND EXISTS (SELECT 1 FROM sys.database_principals WHERE name = @Group)
+                INSERT @Log (StepName, TargetPrincipal, Status, Details, TransactionOutcome)
+                VALUES (@Step, @Group, N'WARNING', N'DBAdmin already has a user with this name, but the instance has no login for it. The live run checks whether they match.', N'NONE');
+            ELSE IF @UserName IS NULL AND EXISTS (SELECT 1 FROM sys.database_principals WHERE name = @Group)
                 THROW 51204, N'DBAdmin has a user with this name that belongs to a different login. Fix the orphaned user first.', 1;
 
             IF @UserName IS NOT NULL
@@ -257,7 +274,14 @@ IF @WhatIf = 0
 
 SELECT @FailedCount = COUNT(*) FROM @Log WHERE Status = N'FAILED';
 IF @FailedCount > 0
+BEGIN
+    DECLARE @FailText nvarchar(max) = N'';     -- the reasons, so the Messages tab is enough on its own
+    SELECT @FailText = @FailText + N'[FAILED] ' + StepName + N' | ' + ISNULL(TargetPrincipal, N'') + N' | '
+                     + ISNULL(N'Msg ' + CONVERT(nvarchar(10), ErrorNumber) + N': ', N'') + ISNULL(Details, N'') + NCHAR(13) + NCHAR(10)
+    FROM @Log WHERE Status = N'FAILED' ORDER BY LogID;
+    PRINT @FailText;
     RAISERROR(N'[FAILED] %d item(s) failed. Review the results, fix the cause and rerun. Completed items are skipped.', 16, 1, @FailedCount);
+END
 ELSE
     RAISERROR(N'[SUCCESS] Script 02 finished (WhatIf=%d).', 0, 1, @WhatIfInt) WITH NOWAIT;
 GO

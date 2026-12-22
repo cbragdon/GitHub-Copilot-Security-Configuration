@@ -40,6 +40,10 @@ Person (in an approved group)
 
 Run the scripts in order. Every script that makes changes starts in preview mode (`@WhatIf = 1`). Preview it, review the results, set `@WhatIf = 0`, run it live, then move to the next one. Each script depends on the one before it having run live.
 
+If anything fails, the Messages tab lists each failure and its reason. **Do not go on to the next script until it is fixed.** If script 02 fails for a group, nobody in that group can use Copilot. Script 05 will not run until at least one group has access.
+
+Run each whole file with nothing highlighted. SSMS runs only the highlighted text, which can give misleading syntax errors.
+
 | # | Script | Purpose |
 |---|---|---|
 | 01 | `DeploymentAudit_Setup` | Creates the deployment audit table |

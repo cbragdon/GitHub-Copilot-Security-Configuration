@@ -122,7 +122,9 @@ BEGIN
             -- 2. DBAdmin user: anything beyond CONNECT means it is used for something else
             ---------------------------------------------------------------------------
             SET @Step = N'Group user in DBAdmin';
-            SELECT @UserId = principal_id, @UserName = name FROM sys.database_principals WHERE sid = @GroupSid;
+            -- An Entra user made from a login can have 2 extra bytes on its SID, so compare the first 16.
+            SELECT @UserId = principal_id, @UserName = name FROM sys.database_principals
+            WHERE sid = @GroupSid OR (@GroupType = 'X' AND type = 'X' AND SUBSTRING(sid, 1, 16) = SUBSTRING(@GroupSid, 1, 16));
             IF @UserId IS NULL
             BEGIN
                 SET @UserClear = 1;
@@ -187,8 +189,8 @@ BEGIN
                     IF ISNULL(HAS_DBACCESS(@Db), 0) = 1
                     BEGIN TRY
                         SET @Proc = QUOTENAME(@Db) + N'.sys.sp_executesql';
-                        EXEC @Proc N'SELECT @n = COUNT(*) FROM sys.database_principals WHERE sid = @s;',
-                             N'@s varbinary(85), @n int OUTPUT', @s = @GroupSid, @n = @Found OUTPUT;
+                        EXEC @Proc N'SELECT @n = COUNT(*) FROM sys.database_principals WHERE sid = @s OR (@t = ''X'' AND type = ''X'' AND SUBSTRING(sid, 1, 16) = SUBSTRING(@s, 1, 16));',
+                             N'@s varbinary(85), @t char(1), @n int OUTPUT', @s = @GroupSid, @t = @GroupType, @n = @Found OUTPUT;
                     END TRY
                     BEGIN CATCH
                         SET @Found = NULL;      -- unreadable: treated as "could not be checked"
@@ -257,7 +259,14 @@ IF @WhatIf = 0
     FROM @Log ORDER BY LogID;
 SELECT @FailedCount = COUNT(*) FROM @Log WHERE Status = N'FAILED';
 IF @FailedCount > 0
+BEGIN
+    DECLARE @FailText nvarchar(max) = N'';     -- the reasons, so the Messages tab is enough on its own
+    SELECT @FailText = @FailText + N'[FAILED] ' + StepName + N' | ' + ISNULL(TargetPrincipal, N'') + N' | '
+                     + ISNULL(N'Msg ' + CONVERT(nvarchar(10), ErrorNumber) + N': ', N'') + ISNULL(Details, N'') + NCHAR(13) + NCHAR(10)
+    FROM @Log WHERE Status = N'FAILED' ORDER BY LogID;
+    PRINT @FailText;
     RAISERROR(N'[FAILED] %d item(s) failed. Review the results, fix the cause and rerun.', 16, 1, @FailedCount);
+END
 ELSE
     RAISERROR(N'[SUCCESS] Script 07 finished (WhatIf=%d).', 0, 1, @WhatIfInt) WITH NOWAIT;
 GO

@@ -311,7 +311,14 @@ IF @WhatIf = 0
     FROM @Log ORDER BY LogID;
 SELECT @FailedCount = COUNT(*) FROM @Log WHERE Status = N'FAILED';
 IF @FailedCount > 0
+BEGIN
+    DECLARE @FailText nvarchar(max) = N'';     -- the reasons, so the Messages tab is enough on its own
+    SELECT @FailText = @FailText + N'[FAILED] ' + StepName + N' | ' + ISNULL(TargetPrincipal, N'') + N' | '
+                     + ISNULL(N'Msg ' + CONVERT(nvarchar(10), ErrorNumber) + N': ', N'') + ISNULL(Details, N'') + NCHAR(13) + NCHAR(10)
+    FROM @Log WHERE Status = N'FAILED' ORDER BY LogID;
+    PRINT @FailText;
     RAISERROR(N'[FAILED] %d item(s) failed. Review the results, fix the cause and rerun.', 16, 1, @FailedCount);
+END
 ELSE
     RAISERROR(N'[SUCCESS] Script 04 finished (WhatIf=%d).', 0, 1, @WhatIfInt) WITH NOWAIT;
 GO
