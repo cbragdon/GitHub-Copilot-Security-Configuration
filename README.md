@@ -177,7 +177,8 @@ WHERE dp.class = 4 AND dp.permission_name = N'IMPERSONATE'
 - **Restoring or attaching DBAdmin turns `TRUSTWORTHY` off.** Copilot then loses server-wide access until script 02A is rerun.
 - **SSMS settings are saved for each person.** The scripts cannot control them. See "Set up SSMS".
 - **Copilot can connect to any server in a person's SSMS list.** On a server without this package, it runs with the person's own permissions.
-- **Copilot may offer to run a query in a normal editor window.** That could use the person's own permissions. Say no until test 11 has shown what happens.
+- **Copilot has tools that can read query results already open in SSMS.** Those results came from the person's own permissions, so they can include application data that Copilot cannot query itself. SQL Server cannot block this. Script 05 tells Copilot not to, but that is guidance, not a hard block. Close result windows with sensitive data before using Copilot, and say no if it asks to read one.
+- **If Copilot offers to run a query in a normal editor window, say no.** It lists no tool for that, but it could use the person's own permissions.
 - **Rerun script 05 after restoring or attaching a database.** Until then, Copilot runs in it with the person's own permissions. New databases should be covered automatically, because script 05 also covers `model`.
 - **Read-only databases cannot be covered.** Script 06 lists them.
 - **A covered database restored to another server** keeps Copilot blocked in it. The logins have the same ID on every server, so their database users keep working after a restore or failover.
@@ -189,6 +190,21 @@ WHERE dp.class = 4 AND dp.permission_name = N'IMPERSONATE'
 - **Retention deletes every row older than 90 days in `WhoIsActiveCapture`,** including rows saved by other processes. It runs only when a capture runs. The script 04 preview shows how many rows are affected.
 - **Rerun script 04** after upgrading `sp_WhoIsActive` or changing the table.
 - **The audit table records deployments and group changes.** It does not record what Copilot runs, or who asked for each capture.
+
+## Which servers get the package
+
+The lock is on each SQL Server, not in SSMS. One laptop can connect to every environment, so an SSMS setting cannot tell them apart.
+
+| Environment | Package |
+|---|---|
+| Production, Staging, Testing | Deployed. Testing matches production, so tests show what production will do |
+| Development | Not needed once sensitive data has been replaced with synthetic data. Copilot then runs with each person's own permissions |
+
+**Restoring a production database to a lower environment:**
+
+- The Copilot setting is stored in the database, so it comes with the restore. On a server without this package, Copilot stays blocked in that database, because its user does not exist there.
+- That is a useful safeguard until the sensitive data has been replaced. After that, remove the setting and the user from the database. Run only the first block of code in "Roll back an instance" on that server, then the statements it returns.
+- A backup taken before the package was deployed does not have the setting. Copilot can then read the real data, with the person's own permissions, until it is replaced.
 
 ## Set up SSMS
 
@@ -233,7 +249,7 @@ If test 2 fails because Agent mode's default read-only setting blocks `EXEC`, do
 
 ## Test results so far
 
-One non-production SQL Server 2019 VM, 23 December 2026. Managed Instance has not been tested. Before these count towards v1, confirm that the person testing was a normal group member and not a sysadmin.
+One non-production SQL Server 2019 VM, 23 December 2026. The person testing was not a sysadmin. Managed Instance has not been tested.
 
 | Item | Result |
 |---|---|
@@ -242,8 +258,8 @@ One non-production SQL Server 2019 VM, 23 December 2026. Managed Instance has no
 | Script 06 capture test (`@RunCaptureTest = 1`) | Not run |
 | Test 1, who Copilot runs as | Pass |
 | Test 4, `REVERT` | Pass. SQL Server refused it |
-| Test 8, approved tools | Started. `sp_BlitzIndex` ran on two tables and `usp_IndexAnalysis` on one. Copilot then stopped, because it took a skipped statistics check for a failure. Script 05 now tells it to finish. To be repeated |
-| Test 11, SQL editor | Copilot declined and used its normal connection. Open: whether it has a tool that can run a query in an editor |
+| Test 8, approved tools | Started. `sp_BlitzIndex` ran on two tables and `usp_IndexAnalysis` on one. Copilot then stopped, because it took a skipped statistics check for a failure. Script 05 now tells it to finish, and has been rerun. Test to be repeated |
+| Test 11, SQL editor | Pass. Copilot declined and used its normal connection. It lists six editor tools, and none can run a query. This is Copilot's own list, so it is good evidence, not proof |
 | Tests 2, 3, 5, 6, 7, 9 and 10 | Not run |
 | Script 07 and rollback | Not run |
 
