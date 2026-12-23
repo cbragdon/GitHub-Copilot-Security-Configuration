@@ -332,10 +332,12 @@ BEGIN
     SELECT @os = COUNT(CASE WHEN 1 IN (HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''SELECT''), HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''INSERT''),
                     HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''UPDATE''), HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''DELETE''),
                     HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''EXECUTE'')) THEN 1 END),
-           @nd = COUNT(CASE WHEN (SELECT COUNT(*) FROM sys.database_permissions p WHERE p.class = 3 AND p.major_id = s.schema_id AND p.state = ''D''
-                    AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N''GHCP_Diagnostics_User'')
-                    AND p.permission_name IN (N''SELECT'', N''INSERT'', N''UPDATE'', N''DELETE'', N''EXECUTE'')) < 5 THEN 1 END)
+           @nd = COUNT(CASE WHEN d.Denies < 5 THEN 1 END)
     FROM sys.schemas s
+    CROSS APPLY (SELECT COUNT(*) AS Denies FROM sys.database_permissions p
+                 WHERE p.class = 3 AND p.major_id = s.schema_id AND p.state = ''D''
+                   AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N''GHCP_Diagnostics_User'')
+                   AND p.permission_name IN (N''SELECT'', N''INSERT'', N''UPDATE'', N''DELETE'', N''EXECUTE'')) d
     WHERE s.name NOT IN (N''sys'', N''INFORMATION_SCHEMA'')
       AND (s.schema_id < 16384 OR EXISTS (SELECT 1 FROM sys.objects o WHERE o.schema_id = s.schema_id));
     -- Columns granted one by one, because a column grant can override a deny
@@ -369,7 +371,7 @@ ELSE SELECT @os = 0, @oc = 0, @nd = 0;',
         END TRY
         BEGIN CATCH
             SET @ErrorText = LEFT(ERROR_MESSAGE(), 900);
-            INSERT @Checks VALUES (N'Database access', @Db, N'WARNING', N'Could not be checked: ' + @ErrorText);
+            INSERT @Checks VALUES (N'Database access', @Db, N'FAIL', N'Could not be checked, so access is unknown: ' + @ErrorText);
         END CATCH;
         BEGIN TRY   -- a real read, because usp_IndexAnalysis and sp_BlitzIndex depend on it
             EXEC @Proc N'SELECT @n = COUNT(*) FROM (SELECT TOP (1) 1 AS x FROM sys.sql_expression_dependencies) q;', N'@n int OUTPUT', @n = @Reads OUTPUT;
