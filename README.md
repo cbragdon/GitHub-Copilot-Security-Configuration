@@ -177,7 +177,7 @@ WHERE dp.class = 4 AND dp.permission_name = N'IMPERSONATE'
 - **Restoring or attaching DBAdmin turns `TRUSTWORTHY` off.** Copilot then loses server-wide access until script 02A is rerun.
 - **SSMS settings are saved for each person.** The scripts cannot control them. See "Set up SSMS".
 - **Copilot can connect to any server in a person's SSMS list.** On a server without this package, it runs with the person's own permissions.
-- **Copilot has tools that can read query results already open in SSMS.** Those results came from the person's own permissions, so they can include application data that Copilot cannot query itself. SQL Server cannot block this. Script 05 tells Copilot not to, but that is guidance, not a hard block. Close result windows with sensitive data before using Copilot, and say no if it asks to read one.
+- **Copilot has tools that can read query results already open in SSMS.** Those results came from the person's own permissions, so they can include application data that Copilot cannot query itself. SQL Server cannot block this, and Microsoft added it on purpose in SSMS 22.5. The rule in script 05 did not stop it in testing, because Copilot can read results without connecting to a database. The rules file in "Set up SSMS" is the next thing to test, and it is guidance too. Close result windows with sensitive data before using Copilot, and say no if it asks to read one.
 - **If Copilot offers to run a query in a normal editor window, say no.** It lists no tool for that, but it could use the person's own permissions.
 - **Rerun script 05 after restoring or attaching a database.** Until then, Copilot runs in it with the person's own permissions. New databases should be covered automatically, because script 05 also covers `model`.
 - **Read-only databases cannot be covered.** Script 06 lists them.
@@ -227,6 +227,15 @@ Remove these saved approvals if they are set to **Always**:
 
 Approvals reduce the risk of a mistake. Microsoft says they are not a security boundary. SQL Server permissions are.
 
+### Copilot rules file
+
+`ssms/copilot-instructions.md` tells Copilot not to read open query results. Microsoft says SSMS applies this file to all of a person's Copilot sessions, so it does not depend on a database connection. **Not tested yet.**
+
+1. Copy it to `%USERPROFILE%\copilot-instructions.md` on the laptop. If that file already exists, add these rules to it instead of replacing it. Copilot may have saved the person's own preferences there.
+2. Restart SSMS and start a new chat.
+
+The file applies to every server the person connects to, including development. Anyone can edit their own copy, so it is guidance and not a hard block.
+
 ## Tests that need SSMS
 
 Use one SQL Server VM and one Managed Instance, both non-production. Sign in as a normal member of an approved group, not as a sysadmin. Connect to DBAdmin.
@@ -260,6 +269,7 @@ One non-production SQL Server 2019 VM, 23 December 2026. The person testing was 
 | Test 4, `REVERT` | Pass. SQL Server refused it |
 | Test 8, approved tools | Started. `sp_BlitzIndex` ran on two tables and `usp_IndexAnalysis` on one. Copilot then stopped, because it took a skipped statistics check for a failure. Script 05 now tells it to finish, and has been rerun. Test to be repeated |
 | Test 11, SQL editor | Pass. Copilot declined and used its normal connection. It lists six editor tools, and none can run a query. This is Copilot's own list, so it is good evidence, not proof |
+| Reading open query results | **Copilot can do it.** It read a marker value from an open results grid, before and after the rule was added to script 05 |
 | Tests 2, 3, 5, 6, 7, 9 and 10 | Not run |
 | Script 07 and rollback | Not run |
 
