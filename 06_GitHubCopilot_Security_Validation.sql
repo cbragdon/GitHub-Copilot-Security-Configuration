@@ -39,7 +39,7 @@ DECLARE @Version nvarchar(20) = N'POC';
 DECLARE @CopilotUserId int, @SameNameUser int;
 DECLARE @Risks TABLE (PrincipalName nvarchar(256) NOT NULL, Reason nvarchar(400) NOT NULL);
 DECLARE @LoginId int, @StatePerm nvarchar(128) = N'VIEW SERVER STATE', @Db sysname, @Proc nvarchar(300), @SQL nvarchar(max);
-DECLARE @SessionsBefore int, @SessionsAfter int, @Reads int, @Writes int, @Runs int, @DbRights int;
+DECLARE @SessionsBefore int, @SessionsAfter int, @Reads int, @Writes int, @Runs int, @DbRights int, @OpenSchemas int, @OpenColumns int, @NoDeny int;
 DECLARE @Started datetime, @Saved int, @ErrorText nvarchar(2048), @FailedCount int;
 DECLARE @Checks TABLE
 (
@@ -304,35 +304,68 @@ BEGIN TRY
     FETCH NEXT FROM DbCursor INTO @Db;
     WHILE @@FETCH_STATUS = 0
     BEGIN
-        SELECT @Reads = NULL, @Writes = NULL, @Runs = NULL, @DbRights = NULL;
+        SELECT @Reads = NULL, @Writes = NULL, @Runs = NULL, @DbRights = NULL, @OpenSchemas = NULL, @OpenColumns = NULL, @NoDeny = NULL;
         SET @Proc = QUOTENAME(@Db) + N'.sys.sp_executesql';
         BEGIN TRY
             EXEC @Proc N'
-SELECT @r = ISNULL(SUM(CASE WHEN o.type IN (''U'',''V'') AND DB_NAME() <> N''DBAdmin'' THEN HAS_PERMS_BY_NAME(n.Full_Name, ''OBJECT'', ''SELECT'') END), 0),
-       @w = ISNULL(SUM(CASE WHEN o.type IN (''U'',''V'') AND 1 IN (HAS_PERMS_BY_NAME(n.Full_Name, ''OBJECT'', ''INSERT''),
+SELECT @r = ISNULL(SUM(CASE WHEN o.type IN (''U'',''V'',''IF'',''TF'',''FT'') AND DB_NAME() <> N''DBAdmin'' THEN HAS_PERMS_BY_NAME(n.Full_Name, ''OBJECT'', ''SELECT'') END), 0),
+       -- History tables are left out: SQL Server blocks direct changes to them whatever the permissions say
+       @w = ISNULL(SUM(CASE WHEN o.type IN (''U'',''V'') AND ISNULL(t.temporal_type, 0) <> 1 AND 1 IN (HAS_PERMS_BY_NAME(n.Full_Name, ''OBJECT'', ''INSERT''),
                     HAS_PERMS_BY_NAME(n.Full_Name, ''OBJECT'', ''UPDATE''), HAS_PERMS_BY_NAME(n.Full_Name, ''OBJECT'', ''DELETE'')) THEN 1 END), 0),
-       @x = ISNULL(SUM(CASE WHEN o.type IN (''P'',''PC'') THEN HAS_PERMS_BY_NAME(n.Full_Name, ''OBJECT'', ''EXECUTE'') END), 0)
+       @x = ISNULL(SUM(CASE WHEN o.type IN (''P'',''PC'',''FN'',''FS'') THEN HAS_PERMS_BY_NAME(n.Full_Name, ''OBJECT'', ''EXECUTE'') END), 0)
 FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id
+LEFT JOIN sys.tables t ON t.object_id = o.object_id
 CROSS APPLY (SELECT QUOTENAME(s.name) + N''.'' + QUOTENAME(o.name) AS Full_Name) n
-WHERE o.is_ms_shipped = 0 AND o.type IN (''U'',''V'',''P'',''PC'')
+WHERE o.is_ms_shipped = 0 AND o.type IN (''U'',''V'',''IF'',''TF'',''FT'',''P'',''PC'',''FN'',''FS'')
   AND NOT (DB_NAME() = N''DBAdmin'' AND s.name = N''dbo'' AND CHARINDEX(N''|'' + o.name + N''|'', @known) > 0)
   AND NOT (DB_NAME() = N''DBAdmin'' AND s.name = N''dbo'' AND o.name IN (N''WhoIsActiveCapture'', N''usp_GHCP_CaptureWhoIsActive'',
            N''usp_GHCP_CaptureBlitzFirst'', N''BlitzFirst'', N''BlitzFirst_WaitStats'', N''BlitzFirst_FileStats'', N''BlitzFirst_PerfmonStats''));
 SELECT @d = COUNT(*) FROM (VALUES (N''CONTROL''),(N''ALTER''),(N''CREATE TABLE''),(N''CREATE PROCEDURE''),
        (N''SELECT''),(N''INSERT''),(N''UPDATE''),(N''DELETE''),(N''EXECUTE'')) v(P)
 WHERE HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), ''DATABASE'', v.P) = 1
-  AND NOT (DB_NAME() = N''DBAdmin'' AND v.P = N''SELECT'');',
-                N'@known nvarchar(max), @r int OUTPUT, @w int OUTPUT, @x int OUTPUT, @d int OUTPUT', @known = @KnownTools,
-                @r = @Reads OUTPUT, @w = @Writes OUTPUT, @x = @Runs OUTPUT, @d = @DbRights OUTPUT;
+  AND NOT (DB_NAME() = N''DBAdmin'' AND v.P = N''SELECT'')
+  -- Elsewhere these five are denied schema by schema, so they are tested on the schemas below
+  AND (DB_NAME() = N''DBAdmin'' OR v.P NOT IN (N''SELECT'', N''INSERT'', N''UPDATE'', N''DELETE'', N''EXECUTE''));
+IF DB_NAME() <> N''DBAdmin''
+BEGIN
+    -- Schemas where any of the five is still allowed, or where script 05 has not added all five denies
+    SELECT @os = COUNT(CASE WHEN 1 IN (HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''SELECT''), HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''INSERT''),
+                    HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''UPDATE''), HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''DELETE''),
+                    HAS_PERMS_BY_NAME(QUOTENAME(s.name), ''SCHEMA'', ''EXECUTE'')) THEN 1 END),
+           @nd = COUNT(CASE WHEN (SELECT COUNT(*) FROM sys.database_permissions p WHERE p.class = 3 AND p.major_id = s.schema_id AND p.state = ''D''
+                    AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N''GHCP_Diagnostics_User'')
+                    AND p.permission_name IN (N''SELECT'', N''INSERT'', N''UPDATE'', N''DELETE'', N''EXECUTE'')) < 5 THEN 1 END)
+    FROM sys.schemas s
+    WHERE s.name NOT IN (N''sys'', N''INFORMATION_SCHEMA'')
+      AND (s.schema_id < 16384 OR EXISTS (SELECT 1 FROM sys.objects o WHERE o.schema_id = s.schema_id));
+    -- Columns granted one by one, because a column grant can override a deny
+    SELECT @oc = COUNT(*)
+    FROM (SELECT DISTINCT p.major_id, p.minor_id, p.permission_name FROM sys.database_permissions p
+          WHERE p.class = 1 AND p.minor_id > 0 AND p.state IN (''G'',''W'') AND p.permission_name IN (N''SELECT'', N''UPDATE'')) p
+    JOIN sys.objects o ON o.object_id = p.major_id AND o.is_ms_shipped = 0
+    JOIN sys.columns c ON c.object_id = p.major_id AND c.column_id = p.minor_id
+    WHERE HAS_PERMS_BY_NAME(QUOTENAME(SCHEMA_NAME(o.schema_id)) + N''.'' + QUOTENAME(o.name), ''OBJECT'', p.permission_name, QUOTENAME(c.name), ''COLUMN'') = 1;
+END
+ELSE SELECT @os = 0, @oc = 0, @nd = 0;',
+                N'@known nvarchar(max), @r int OUTPUT, @w int OUTPUT, @x int OUTPUT, @d int OUTPUT, @os int OUTPUT, @oc int OUTPUT, @nd int OUTPUT', @known = @KnownTools,
+                @r = @Reads OUTPUT, @w = @Writes OUTPUT, @x = @Runs OUTPUT, @d = @DbRights OUTPUT,
+                @os = @OpenSchemas OUTPUT, @oc = @OpenColumns OUTPUT, @nd = @NoDeny OUTPUT;
             INSERT @Checks (Area, CheckName, Result, Details)
             VALUES (N'Database access', @Db,
-                CASE WHEN @DbRights > 0 OR @Writes > 0 OR @Reads > 0 THEN N'FAIL'
+                CASE WHEN @DbRights > 0 OR @Writes > 0 OR @Reads > 0 OR @OpenSchemas > 0 OR @OpenColumns > 0
+                          OR (@Runs > 0 AND @Db <> N'DBAdmin') THEN N'FAIL'
                      WHEN @Runs > 0 THEN N'WARNING' ELSE N'PASS' END,
-                CASE WHEN @DbRights = 0 AND @Reads = 0 AND @Writes = 0 AND @Runs = 0
+                CASE WHEN @DbRights = 0 AND @Reads = 0 AND @Writes = 0 AND @Runs = 0 AND @OpenSchemas = 0 AND @OpenColumns = 0
                      THEN N'No access to user objects beyond this package.'
                      ELSE N'Readable: ' + CONVERT(nvarchar(10), @Reads) + N', writable: ' + CONVERT(nvarchar(10), @Writes)
                         + N', executable: ' + CONVERT(nvarchar(10), @Runs) + N', database-wide rights: ' + CONVERT(nvarchar(10), @DbRights)
-                        + N'. Usually caused by grants to public. Only DBAdmin tables should be readable.' END);
+                        + N', schemas still open: ' + CONVERT(nvarchar(10), @OpenSchemas) + N', columns still open: ' + CONVERT(nvarchar(10), @OpenColumns)
+                        + N'. Usually caused by grants to public.' + CASE WHEN @Db = N'DBAdmin' THEN N'' ELSE N' Rerun script 05 to add the denies. To see the source, run troubleshooting\Find_Unexpected_Access.sql.' END END);
+            IF @Db <> N'DBAdmin'
+                INSERT @Checks (Area, CheckName, Result, Details)
+                VALUES (N'Deny rules', @Db, CASE WHEN @NoDeny = 0 THEN N'PASS' ELSE N'WARNING' END,
+                        CASE WHEN @NoDeny = 0 THEN N'Copilot is denied on every application schema.'
+                             ELSE CONVERT(nvarchar(10), @NoDeny) + N' schema(s) do not have the denies. Rerun script 05. Read-only databases cannot have them.' END);
         END TRY
         BEGIN CATCH
             SET @ErrorText = LEFT(ERROR_MESSAGE(), 900);

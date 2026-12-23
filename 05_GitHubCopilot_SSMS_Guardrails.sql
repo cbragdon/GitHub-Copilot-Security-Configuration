@@ -20,7 +20,18 @@
 
   COPILOT CANNOT READ APPLICATION TABLES
     This script never grants SELECT on them. DBAdmin is the only database Copilot can read
-    (script 03). If database-wide SELECT is found anywhere else, a warning shows how to remove it.
+    (script 03).
+
+    Some databases give rights to public, and every database user gets those. So in each
+    database except DBAdmin, model, master, msdb and tempdb, this script also denies
+    GHCP_Diagnostics_User SELECT, INSERT, UPDATE, DELETE and EXECUTE on every schema except sys
+    and INFORMATION_SCHEMA. A deny overrides a grant to public.
+    - It applies to Copilot's user only. The rights public has are not changed, so applications
+      and people keep their access.
+    - The system views that the tools need are not denied.
+    - RERUN THIS SCRIPT WHEN A SCHEMA IS ADDED. Script 06 reports schemas that were missed.
+    - model is left out because tempdb is built from it, and denies there could stop the tools
+      from using temporary tables.
 
   EVERY DATABASE IS COVERED BY DEFAULT, INCLUDING SYSTEM DATABASES
     SSMS reads the setting from each database separately, so it is added to all of them.
@@ -69,7 +80,7 @@ DECLARE @Db sysname, @Proc nvarchar(300), @SQL nvarchar(max), @Current nvarchar(
 DECLARE @ErrorNumber int, @ErrorText nvarchar(2048), @FailedCount int;
 DECLARE @LoginSid varbinary(85) = (SELECT sid FROM sys.server_principals WHERE name = N'GHCP_Diagnostics');
 DECLARE @UserHere sysname;     -- the name this package uses in the current database
-DECLARE @DbUser sysname, @Orphan bit, @HasView bit, @HasRead bit;
+DECLARE @DbUser sysname, @Orphan bit, @HasView bit, @DenySQL nvarchar(max);
 DECLARE @Log TABLE
 (
     LogID int IDENTITY(1,1) PRIMARY KEY,
@@ -198,7 +209,7 @@ BEGIN
             IF @Db NOT IN (N'master', N'msdb', N'tempdb')
             BEGIN TRY
                 SET @UserHere = CASE WHEN @Db = N'DBAdmin' THEN N'GHCP_Diagnostics' ELSE N'GHCP_Diagnostics_User' END;
-                SELECT @DbUser = NULL, @Orphan = 0, @HasView = 0, @HasRead = 0;
+                SELECT @DbUser = NULL, @Orphan = 0, @HasView = 0, @DenySQL = N'';
                 EXEC @Proc N'
                     SELECT @u = name FROM sys.database_principals WHERE sid = @s;
                     IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = @un AND (sid IS NULL OR sid <> @s))
@@ -207,34 +218,40 @@ BEGIN
                                AND major_id = OBJECT_ID(N''sys.sql_expression_dependencies'')
                                AND grantee_principal_id = DATABASE_PRINCIPAL_ID(@un))
                         SET @v = 1;
-                    IF EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 0 AND permission_name = N''SELECT'' AND state IN (''G'',''W'')
-                               AND grantee_principal_id = DATABASE_PRINCIPAL_ID(@un))
-                        SET @r = 1;',
-                    N'@s varbinary(85), @un sysname, @u sysname OUTPUT, @o bit OUTPUT, @v bit OUTPUT, @r bit OUTPUT',
-                    @s = @LoginSid, @un = @UserHere, @u = @DbUser OUTPUT, @o = @Orphan OUTPUT, @v = @HasView OUTPUT, @r = @HasRead OUTPUT;
+                    -- One DENY for each schema that does not have all five yet
+                    IF DB_NAME() NOT IN (N''DBAdmin'', N''model'')
+                        SELECT @d = @d + N'' DENY SELECT, INSERT, UPDATE, DELETE, EXECUTE ON SCHEMA::'' + QUOTENAME(s.name) + N'' TO '' + QUOTENAME(@un) + N'';''
+                        FROM sys.schemas s
+                        WHERE s.name NOT IN (N''sys'', N''INFORMATION_SCHEMA'')
+                          AND (s.schema_id < 16384 OR EXISTS (SELECT 1 FROM sys.objects o WHERE o.schema_id = s.schema_id))
+                          AND (SELECT COUNT(*) FROM sys.database_permissions p
+                               WHERE p.class = 3 AND p.major_id = s.schema_id AND p.state = ''D'' AND p.grantee_principal_id = DATABASE_PRINCIPAL_ID(@un)
+                                 AND p.permission_name IN (N''SELECT'', N''INSERT'', N''UPDATE'', N''DELETE'', N''EXECUTE'')) < 5;',
+                    N'@s varbinary(85), @un sysname, @u sysname OUTPUT, @o bit OUTPUT, @v bit OUTPUT, @d nvarchar(max) OUTPUT',
+                    @s = @LoginSid, @un = @UserHere, @u = @DbUser OUTPUT, @o = @Orphan OUTPUT, @v = @HasView OUTPUT, @d = @DenySQL OUTPUT;
                 IF @DbUser IS NOT NULL AND @DbUser <> @UserHere
                     THROW 51510, N'The Copilot login is mapped to a user with an unexpected name in this database. In DBAdmin, run script 02. Elsewhere, review that user first.', 1;
 
-                IF @DbUser IS NOT NULL AND @HasView = 1
+                IF @DbUser IS NOT NULL AND @HasView = 1 AND @DenySQL = N''
                     INSERT @Log (DatabaseName, StepName, Status, Details, TransactionOutcome)
                     VALUES (@Db, N'User and access', N'EXISTS', N'Already in place.', N'NONE');
                 ELSE IF @WhatIf = 1
                     INSERT @Log (DatabaseName, StepName, Status, Details, TransactionOutcome)
-                    VALUES (@Db, N'User and access', N'WOULD_ADD', N'Would add the user if missing, and grant SELECT on sys.sql_expression_dependencies.', N'NONE');
+                    VALUES (@Db, N'User and access', N'WOULD_ADD', N'Would add whichever is missing: the user, SELECT on sys.sql_expression_dependencies, and the denies.'
+                            + CASE WHEN @DenySQL = N'' THEN N'' ELSE N' Denies:' + @DenySQL END, N'NONE');
                 ELSE
                 BEGIN
                     SET @SQL = CASE WHEN @Orphan = 1 THEN N'ALTER USER ' + QUOTENAME(@UserHere) + N' WITH LOGIN = [GHCP_Diagnostics];'
                                     WHEN @DbUser IS NULL THEN N'CREATE USER ' + QUOTENAME(@UserHere) + N' FOR LOGIN [GHCP_Diagnostics];' ELSE N'' END
-                             + N' GRANT SELECT ON OBJECT::sys.sql_expression_dependencies TO ' + QUOTENAME(@UserHere) + N';';
+                             + N' GRANT SELECT ON OBJECT::sys.sql_expression_dependencies TO ' + QUOTENAME(@UserHere) + N';'
+                             + @DenySQL;
                     BEGIN TRANSACTION;
                     EXEC @Proc @SQL;
                     COMMIT TRANSACTION;
                     INSERT @Log (DatabaseName, StepName, Status, Details, TransactionOutcome)
-                    VALUES (@Db, N'User and access', N'ADDED', N'User in place with SELECT on sys.sql_expression_dependencies.', N'COMMITTED');
+                    VALUES (@Db, N'User and access', N'ADDED', N'User in place with SELECT on sys.sql_expression_dependencies.'
+                            + CASE WHEN @DenySQL = N'' THEN N'' ELSE N' Added:' + @DenySQL END, N'COMMITTED');
                 END;
-                IF @HasRead = 1 AND @Db <> N'DBAdmin'
-                    INSERT @Log (DatabaseName, StepName, Status, Details, TransactionOutcome)
-                    VALUES (@Db, N'User and access', N'WARNING', N'Copilot can read every table here, which is not allowed. To stop it, run in that database: REVOKE SELECT FROM [GHCP_Diagnostics_User];', N'NONE');
             END TRY
             BEGIN CATCH
                 SET @ErrorNumber = ERROR_NUMBER(); SET @ErrorText = ERROR_MESSAGE();

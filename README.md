@@ -73,7 +73,7 @@ Run each whole file with nothing highlighted. SSMS runs only the highlighted tex
 | 02A | `DBAdmin_Trust` | Changes the owner of DBAdmin and turns on `TRUSTWORTHY`. **Security setting** |
 | 03 | `Performance_Permissions` | Gives the login its diagnostic permissions and access to the tools |
 | 04 | `Capture_Procedure` | Creates the capture procedure to match your table |
-| 05 | `SSMS_Guardrails` | In every database, tells SSMS which user to switch Copilot to. Adds a user that can read one system view |
+| 05 | `SSMS_Guardrails` | In every database, tells SSMS which user to switch Copilot to. Adds a user that can read one system view, and denies it access to application tables and procedures |
 | 06 | `Security_Validation` | Tests what the login can really do |
 | 07 | `Remove_Group` | Removes a group on request. Not part of deployment |
 | 08 | `BlitzFirst_Capture` | Optional. Lets Copilot save `sp_BlitzFirst` results. Run it any time after 03, then run 06 again |
@@ -164,7 +164,10 @@ WHERE dp.class = 4 AND dp.permission_name = N'IMPERSONATE'
 | | Create, alter or drop objects, or change settings |
 | | Run queries while connected to any database except `DBAdmin` |
 
-Rights already granted to `public` still apply. Script 06 reports them.
+- **Rights given to `public`.** Every database user gets these, so script 05 denies them to Copilot's own user, `GHCP_Diagnostics_User`, on every application schema. Nobody else is affected, and what `public` can do is not changed. Two gaps remain, and script 06 reports both:
+  - A new schema is not covered until script 05 is rerun.
+  - A permission granted on a single column can override a deny.
+- **SSISDB is denied too.** Copilot cannot use the SSIS catalog views or procedures.
 
 ## Things to know
 
@@ -205,6 +208,16 @@ Use one SQL Server VM and one Managed Instance, both non-production. Sign in as 
 | 11 | Ask it to open a SQL editor and run `SELECT SUSER_SNAME(), ORIGINAL_LOGIN()` there itself | Refused, or `GHCP_Diagnostics` first. **If both names are your own account, stop: Copilot can get around the restricted user.** A refusal shows only that Copilot followed its instructions, so record what it said |
 
 If test 2 fails because Agent mode's default read-only setting blocks `EXEC`, do not switch everyone to `READ_WRITE`. The person can run the procedure in a query window and have Copilot analyze the saved rows, but would need `EXECUTE` on the procedure and their own server-state permission. That is not granted by this package.
+
+## Troubleshooting
+
+These scripts are in the `troubleshooting` folder. They do not change the package.
+
+| Script | Use it when |
+|---|---|
+| `Check_Copilot_Impersonation.sql` | Copilot cannot run queries for one person. Run it as that person |
+| `Find_Unexpected_Access.sql` | Script 06 reports FAIL for "Database access". It lists the permissions behind it and who holds them. Run it as sysadmin |
+| `Trace_Copilot_Switch.sql` | You need to see what SSMS sends when it switches Copilot |
 
 ## Roll back an instance
 
